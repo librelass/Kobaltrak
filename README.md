@@ -122,3 +122,5 @@ make verify
 Kobaltrak is licensed under the **BSD 3-Clause License** (see [LICENSE](LICENSE)). It builds upon **OpenMPT 1.32.12.00** (`soundlib`) and preserves all upstream copyright notices and bundled `assets/ExampleSongs/` unchanged. Kobaltrak is an independent project and is not affiliated with or endorsed by the upstream OpenMPT project.
 
 The bundled **Google Sans Flex** font is licensed under the **SIL Open Font License 1.1** (see [assets/fonts/OFL.txt](assets/fonts/OFL.txt)). Full individual license texts for every compiled and bundled third-party component are included in `usr/share/kobaltrak/Licenses/` inside the AppImage.
+
+UI colors use the **[Catppuccin Mocha](https://github.com/catppuccin/catppuccin)** palette (Blue accent) by the Catppuccin community, licensed under the **MIT License**.
