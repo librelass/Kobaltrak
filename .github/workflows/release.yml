@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Linux build dependencies (headers for SDL2 dlopen backends & metadata validators)
         run: |
@@ -30,11 +30,18 @@ jobs:
             libx11-dev \
             libxext-dev \
             libxrandr-dev \
+            libxrender-dev \
             libxcursor-dev \
             libxi-dev \
             libxfixes-dev \
+            libxss-dev \
             libwayland-dev \
+            libwayland-bin \
+            wayland-protocols \
             libxkbcommon-dev \
+            libegl-dev \
+            libgl-dev \
+            libglx-dev \
             libpipewire-0.3-dev \
             libasound2-dev \
             libjack-jackd2-dev \
@@ -42,7 +49,7 @@ jobs:
             appstream
 
       - name: Cache portable toolchain (.tools)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: .tools
           key: kobaltrak-tools-zig-0.14.0-${{ hashFiles('scripts/bootstrap.sh') }}
@@ -60,7 +67,7 @@ jobs:
         run: sha256sum Kobaltrak-x86_64.AppImage > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Kobaltrak-x86_64-AppImage
           path: |

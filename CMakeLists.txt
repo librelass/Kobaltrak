@@ -238,8 +238,8 @@ set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
 set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
 add_subdirectory("${SDL2_DIR}" "${CMAKE_BINARY_DIR}/deps_sdl2" EXCLUDE_FROM_ALL)
 
-# Enforce required Linux audio & display backends in SDL2 configuration
-foreach(_sdl_req_var IN ITEMS HAVE_PIPEWIRE HAVE_JACK HAVE_ALSA HAVE_WAYLAND HAVE_X11)
+# Enforce required Linux audio, display, and OpenGL backends in SDL2 configuration
+foreach(_sdl_req_var IN ITEMS HAVE_PIPEWIRE HAVE_JACK HAVE_ALSA HAVE_WAYLAND HAVE_X11 SDL_VIDEO_OPENGL)
     get_directory_property(_sdl_req_val DIRECTORY "${SDL2_DIR}" DEFINITION ${_sdl_req_var})
     if(NOT _sdl_req_val)
         message(FATAL_ERROR "Kobaltrak requires SDL2 ${_sdl_req_var} to be enabled, but SDL2 configured it as OFF!")

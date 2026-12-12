@@ -52,24 +52,27 @@ Kobaltrak compiles its own portable Zig `0.14.0` toolchain and links core librar
 **Debian / Ubuntu:**
 ```bash
 sudo apt-get install -y cmake ninja-build pkg-config xz-utils binutils \
-  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
-  libwayland-dev libxkbcommon-dev libpipewire-0.3-dev libasound2-dev \
-  libjack-jackd2-dev desktop-file-utils appstream
+  libx11-dev libxext-dev libxrandr-dev libxrender-dev libxcursor-dev libxi-dev \
+  libxfixes-dev libxss-dev libwayland-dev libwayland-bin wayland-protocols \
+  libxkbcommon-dev libegl-dev libgl-dev libglx-dev libpipewire-0.3-dev \
+  libasound2-dev libjack-jackd2-dev desktop-file-utils appstream
 ```
 
 **Fedora:**
 ```bash
 sudo dnf install -y cmake ninja-build pkgconf-pkg-config xz binutils \
-  libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXi-devel libXfixes-devel \
-  wayland-devel libxkbcommon-devel pipewire-devel alsa-lib-devel \
+  libX11-devel libXext-devel libXrandr-devel libXrender-devel libXcursor-devel \
+  libXi-devel libXfixes-devel libXScrnSaver-devel wayland-devel wayland-protocols-devel \
+  libxkbcommon-devel mesa-libEGL-devel mesa-libGL-devel pipewire-devel alsa-lib-devel \
   pipewire-jack-audio-connection-kit-devel desktop-file-utils appstream
 ```
 
 **Arch Linux:**
 ```bash
 sudo pacman -S --needed cmake ninja pkgconf xz binutils \
-  libx11 libxext libxrandr libxcursor libxi libxfixes \
-  wayland libxkbcommon pipewire alsa-lib jack2 desktop-file-utils appstream
+  libx11 libxext libxrandr libxrender libxcursor libxi libxfixes libxss \
+  wayland wayland-protocols libxkbcommon mesa pipewire alsa-lib jack2 \
+  desktop-file-utils appstream
 ```
 
 ### 2. Bootstrap dependencies & toolchain
