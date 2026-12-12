@@ -1,0 +1,78 @@
+name: Build and Release AppImage
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies (headers for SDL2 dlopen backends & metadata validators)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            pkg-config \
+            xz-utils \
+            binutils \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxfixes-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libpipewire-0.3-dev \
+            libasound2-dev \
+            libjack-jackd2-dev \
+            desktop-file-utils \
+            appstream
+
+      - name: Cache portable toolchain (.tools)
+        uses: actions/cache@v4
+        with:
+          path: .tools
+          key: kobaltrak-tools-zig-0.14.0-${{ hashFiles('scripts/bootstrap.sh') }}
+
+      - name: Bootstrap pinned dependencies & toolchain
+        run: bash scripts/bootstrap.sh
+
+      - name: Build Kobaltrak AppImage (Release, glibc <= 2.31, strict SSE2)
+        run: make appimage
+
+      - name: Verify ELF, GLIBC, SSE2, Licenses & Self-Tests
+        run: bash scripts/verify_appimage.sh Kobaltrak-x86_64.AppImage
+
+      - name: Generate SHA-256 checksum
+        run: sha256sum Kobaltrak-x86_64.AppImage > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kobaltrak-x86_64-AppImage
+          path: |
+            Kobaltrak-x86_64.AppImage
+            SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            Kobaltrak-x86_64.AppImage
+            SHA256SUMS.txt

@@ -1,0 +1,18 @@
+diff --git a/cmake/sdlchecks.cmake b/cmake/sdlchecks.cmake
+index ea4c0ff..ef7fabb 100644
+--- a/cmake/sdlchecks.cmake
++++ b/cmake/sdlchecks.cmake
+@@ -753,6 +753,13 @@ macro(CheckWayland)
+               set(SDL_HAVE_LIBDECOR_GET_MIN_MAX 1)
+             endif()
+             cmake_pop_check_state()
++        elseif(SDL_WAYLAND_LIBDECOR_SHARED AND HAVE_SDL_LOADSO AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/libdecor/include/libdecor.h")
++            set(HAVE_WAYLAND_LIBDECOR TRUE)
++            set(HAVE_LIBDECOR_H 1)
++            set(HAVE_WAYLAND_LIBDECOR_SHARED TRUE)
++            set(SDL_VIDEO_DRIVER_WAYLAND_DYNAMIC_LIBDECOR "\"libdecor-0.so.0\"")
++            set(SDL_HAVE_LIBDECOR_GET_MIN_MAX 1)
++            target_include_directories(sdl-build-options SYSTEM INTERFACE "${CMAKE_SOURCE_DIR}/third_party/libdecor/include")
+         endif()
+       endif()
+ 

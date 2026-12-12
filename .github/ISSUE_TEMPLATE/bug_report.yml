@@ -1,0 +1,87 @@
+name: Bug Report
+description: Report a crash, audio glitch, UI bug, or plugin hosting issue in Kobaltrak
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in Kobaltrak! Please fill in the environment details below so we can reproduce it quickly.
+
+  - type: input
+    id: version
+    attributes:
+      label: Kobaltrak Version
+      description: Output of `./Kobaltrak-x86_64.AppImage --version` or commit SHA if built from source.
+      placeholder: "1.32.12.00"
+    validations:
+      required: true
+
+  - type: input
+    id: distro
+    attributes:
+      label: Linux Distribution & Kernel
+      placeholder: "e.g., Fedora 41 / Ubuntu 24.04 / Arch Linux (6.12)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: display
+    attributes:
+      label: Display Server
+      options:
+        - Wayland
+        - X11
+        - XWayland
+        - Other / Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: audio_backend
+    attributes:
+      label: Audio Backend
+      options:
+        - PipeWire
+        - JACK
+        - ALSA
+        - None / Not applicable
+    validations:
+      required: true
+
+  - type: dropdown
+    id: plugin_format
+    attributes:
+      label: Plugin Format (if plugin-related)
+      options:
+        - Not plugin-related
+        - CLAP
+        - LV2
+        - VST3
+        - Built-in OpenMPT DSP / DMO
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Clear steps to trigger the issue (include plugin name/version or module format if relevant).
+      placeholder: |
+        1. Open Kobaltrak
+        2. Load ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Terminal Output / Screenshots
+      description: Paste any terminal output, crash trace, or drag-and-drop screenshots here.
+      render: shell

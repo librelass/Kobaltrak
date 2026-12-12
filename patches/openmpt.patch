@@ -1,0 +1,296 @@
+diff --git a/common/BuildSettings.h b/common/BuildSettings.h
+index 571da47..58ecd76 100644
+--- a/common/BuildSettings.h
++++ b/common/BuildSettings.h
+@@ -146,7 +146,7 @@
+ 
+ #if defined(LIBOPENMPT_BUILD)
+ 
+-#ifdef MPT_WITH_FLAC
++#if defined(MPT_WITH_FLAC) && !defined(KOBALTRAK_BUILD)
+ #error "Building libopenmpt with FLAC is useless and not a supported configuration. Please fix your build system to not list libflac as a dependency for libopenmpt itself. It is only a dependency of openmpt123."
+ #endif
+ 
+@@ -161,6 +161,9 @@
+ #if defined(LIBOPENMPT_BUILD_TEST)
+ #define ENABLE_TESTS
+ #define MPT_ENABLE_PLAYBACK_TRACE
++#elif defined(KOBALTRAK_BUILD)
++// Kobaltrak native Linux tracker: keep module saving, external samples, FLAC/OGG/Opus, DSP, EQ, AGC, Reverb enabled
++#define MPT_EXTERNAL_SAMPLES
+ #else
+ #define MODPLUG_NO_FILESAVE
+ #endif
+@@ -172,7 +175,7 @@
+ //#define MPT_ALL_LOGGING
+ #define MPT_COMPONENT_MANAGER 0
+ //#define MPT_EXTERNAL_SAMPLES
+-#if defined(ENABLE_TESTS) || defined(MPT_BUILD_HACK_ARCHIVE_SUPPORT)
++#if defined(ENABLE_TESTS) || defined(MPT_BUILD_HACK_ARCHIVE_SUPPORT) || defined(KOBALTRAK_BUILD)
+ #define MPT_ENABLE_CHARSET_LOCALE
+ #else
+ //#define MPT_ENABLE_CHARSET_LOCALE
+diff --git a/soundlib/Load_ftm.cpp b/soundlib/Load_ftm.cpp
+index 6484a32..957bf88 100644
+--- a/soundlib/Load_ftm.cpp
++++ b/soundlib/Load_ftm.cpp
+@@ -10,6 +10,10 @@
+ 
+ #include "stdafx.h"
+ #include "Loaders.h"
++#if defined(MPT_EXTERNAL_SAMPLES)
++#include "mpt/io_file/inputfile.hpp"
++#include "../common/mptFileIO.h"
++#endif
+ 
+ OPENMPT_NAMESPACE_BEGIN
+ 
+diff --git a/soundlib/Load_it.cpp b/soundlib/Load_it.cpp
+index 1d497e5..78efb26 100644
+--- a/soundlib/Load_it.cpp
++++ b/soundlib/Load_it.cpp
+@@ -2021,7 +2021,12 @@ bool CSoundFile::SaveIT(std::ostream &f, const mpt::PathString &filename, bool c
+ 		} else
+ 		{
+ #ifdef MPT_EXTERNAL_SAMPLES
++#if MPT_OS_WINDOWS
+ 			const std::string filenameU8 = mpt::AbsolutePathToRelative(GetSamplePath(smp), filename.GetDirectoryWithDrive()).ToUTF8();
++#else
++			MPT_UNREFERENCED_PARAMETER(filename);
++			const std::string filenameU8 = GetSamplePath(smp).ToUTF8();
++#endif
+ 			const size_t strSize = filenameU8.size();
+ 			size_t intBytes = 0;
+ 			if(mpt::IO::WriteVarInt(f, strSize, &intBytes))
+diff --git a/soundlib/Load_mod.cpp b/soundlib/Load_mod.cpp
+index 59f1888..4d934f5 100644
+--- a/soundlib/Load_mod.cpp
++++ b/soundlib/Load_mod.cpp
+@@ -27,6 +27,7 @@
+ #include "mpt/io_file/inputfile.hpp"
+ #include "mpt/io_file_read/inputfile_filecursor.hpp"
+ #include "../common/mptPathString.h"
++#include <filesystem>
+ #endif  // MPT_EXTERNAL_SAMPLES
+ 
+ OPENMPT_NAMESPACE_BEGIN
+@@ -725,7 +726,12 @@ bool CSoundFile::ReadMOD(FileReader &file, ModLoadingFlags loadFlags)
+ 			{
+ 				mpt::PathString infoName = filename + ext;
+ 				char stMagic[16];
++#if MPT_OS_WINDOWS
+ 				if(mpt::native_fs{}.is_file(infoName))
++#else
++				std::error_code fsEc;
++				if(std::filesystem::is_regular_file(infoName.AsNative(), fsEc))
++#endif
+ 				{
+ 					amFile.emplace(infoName, SettingCacheCompleteFileBeforeLoading());
+ 					if(amFile->IsValid() && (amData = GetFileReader(*amFile)).IsValid() && amData.ReadArray(stMagic))
+diff --git a/soundlib/Load_symmod.cpp b/soundlib/Load_symmod.cpp
+index 99752b6..e83755f 100644
+--- a/soundlib/Load_symmod.cpp
++++ b/soundlib/Load_symmod.cpp
+@@ -1259,7 +1259,7 @@ bool CSoundFile::ReadSymMOD(FileReader &file, ModLoadingFlags loadFlags)
+ 				filename = file.GetOptionalFileName()->GetDirectoryWithDrive() + filename.GetFilename();
+ 			
+ 			if(!LoadExternalSample(sample, filename))
+-				AddToLog(LogError, MPT_UFORMAT("Unable to load sample {}: {}")(sample, filename));
++				AddToLog(LogError, MPT_UFORMAT("Unable to load sample {}: {}")(sample, filename.ToUnicode()));
+ 			else
+ 				ResetSamplePath(sample);
+ 
+diff --git a/soundlib/SampleFormatSFZ.cpp b/soundlib/SampleFormatSFZ.cpp
+index 6a07531..2e2fe54 100644
+--- a/soundlib/SampleFormatSFZ.cpp
++++ b/soundlib/SampleFormatSFZ.cpp
+@@ -10,6 +10,9 @@
+ 
+ #include "stdafx.h"
+ #include "Sndfile.h"
++#include "../common/FileReader.h"
++#include <cfloat>
++#include <filesystem>
+ #ifdef MODPLUG_TRACKER
+ #include "../mptrack/TrackerSettings.h"
+ #include "mpt/io_file/inputfile.hpp"
+@@ -1126,8 +1129,14 @@ bool CSoundFile::SaveSFZInstrument(INSTRUMENTINDEX nInstr, std::ostream &f, cons
+ 	const mpt::PathString sampleBaseName = mpt::PathString::FromNative(mpt::trim(filename.GetFilenameBase().AsNative(), whitespaceDirName));
+ 	const mpt::PathString sampleDirName = (sampleBaseName.empty() ? P_("Samples") : sampleBaseName)  + P_("/");
+ 	const mpt::PathString sampleBasePath = filename.GetDirectoryWithDrive() + sampleDirName;
++#if MPT_OS_WINDOWS
+ 	if(!mpt::native_fs{}.is_directory(sampleBasePath) && !::CreateDirectory(sampleBasePath.AsNative().c_str(), nullptr))
+ 		return false;
++#else
++	std::error_code sfzEc;
++	if(!std::filesystem::is_directory(sampleBasePath.AsNative(), sfzEc) && !std::filesystem::create_directories(sampleBasePath.AsNative(), sfzEc))
++		return false;
++#endif
+ 
+ 	const double tickDuration = m_PlayState.m_nSamplesPerTick / static_cast<double>(m_MixerSettings.gdwMixingFreq);
+ 
+diff --git a/soundlib/SampleFormats.cpp b/soundlib/SampleFormats.cpp
+index 321bcf1..756a8d3 100644
+--- a/soundlib/SampleFormats.cpp
++++ b/soundlib/SampleFormats.cpp
+@@ -2375,7 +2375,16 @@ bool CSoundFile::ReadITSSample(SAMPLEINDEX nSample, FileReader &file, bool rewin
+ 		{
+ 			if(file.GetOptionalFileName())
+ 			{
++#if MPT_OS_WINDOWS
+ 				filename = mpt::RelativePathToAbsolute(filename, file.GetOptionalFileName()->GetDirectoryWithDrive());
++#else
++				std::string normPath = filename.ToUTF8();
++				std::replace(normPath.begin(), normPath.end(), '\\', '/');
++				if(!normPath.empty() && normPath[0] != '/')
++					filename = mpt::PathString::FromUTF8(file.GetOptionalFileName()->GetDirectoryWithDrive().ToUTF8() + "/" + normPath);
++				else
++					filename = mpt::PathString::FromUTF8(normPath);
++#endif
+ 			}
+ 			if(!LoadExternalSample(nSample, filename))
+ 			{
+@@ -2556,7 +2565,12 @@ bool CSoundFile::SaveITIInstrument(INSTRUMENTINDEX nInstr, std::ostream &f, cons
+ 		} else
+ 		{
+ #ifdef MPT_EXTERNAL_SAMPLES
++#if MPT_OS_WINDOWS
+ 			const std::string filenameU8 = mpt::AbsolutePathToRelative(GetSamplePath(smp), filename.GetDirectoryWithDrive()).ToUTF8();
++#else
++			MPT_UNREFERENCED_PARAMETER(filename);
++			const std::string filenameU8 = GetSamplePath(smp).ToUTF8();
++#endif
+ 			const size_t strSize = filenameU8.size();
+ 			size_t intBytes = 0;
+ 			if(mpt::IO::WriteVarInt(f, strSize, &intBytes))
+diff --git a/soundlib/Sndfile.cpp b/soundlib/Sndfile.cpp
+index bcb5db2..9ebea42 100644
+--- a/soundlib/Sndfile.cpp
++++ b/soundlib/Sndfile.cpp
+@@ -619,19 +619,35 @@ bool CSoundFile::CreateInternal(FileReader file, ModLoadingFlags loadFlags)
+ 		if(SampleHasPath(nSmp) && (loadFlags & loadSampleData))
+ 		{
+ 			mpt::PathString filename = GetSamplePath(nSmp);
++#if defined(KOBALTRAK_BUILD)
++			{
++				std::string normPath = filename.ToUTF8();
++				std::replace(normPath.begin(), normPath.end(), '\\', '/');
++				filename = mpt::PathString::FromUTF8(normPath);
++			}
++#endif
+ 			if(file.GetOptionalFileName())
+ 			{
++#if MPT_OS_WINDOWS
+ 				filename = mpt::RelativePathToAbsolute(filename, file.GetOptionalFileName()->GetDirectoryWithDrive());
+-			} else if(GetpModDoc() != nullptr)
++#else
++				std::string fnU8 = filename.ToUTF8();
++				if(!fnU8.empty() && fnU8[0] != '/')
++					filename = mpt::PathString::FromUTF8(file.GetOptionalFileName()->GetDirectoryWithDrive().ToUTF8() + "/" + fnU8);
++#endif
++			}
++#ifdef MODPLUG_TRACKER
++			else if(GetpModDoc() != nullptr)
+ 			{
+ 				filename = mpt::RelativePathToAbsolute(filename, GetpModDoc()->GetPathNameMpt().GetDirectoryWithDrive());
+ 			}
++#endif
+ 			filename = filename.Simplify();
+ 			if(!LoadExternalSample(nSmp, filename))
+ 			{
+ #ifndef MODPLUG_TRACKER
+ 				// OpenMPT has its own way of reporting this error in CModDoc.
+-				AddToLog(LogError, MPT_UFORMAT("Unable to load sample {}: {}")(i, filename.ToUnicode()));
++				AddToLog(LogError, MPT_UFORMAT("Unable to load sample {}: {}")(nSmp, filename.ToUnicode()));
+ #endif // MODPLUG_TRACKER
+ 			}
+ 		} else
+diff --git a/soundlib/plugins/PluginManager.cpp b/soundlib/plugins/PluginManager.cpp
+index be3c7f4..1f54f87 100644
+--- a/soundlib/plugins/PluginManager.cpp
++++ b/soundlib/plugins/PluginManager.cpp
+@@ -68,6 +68,12 @@
+ #endif // MODPLUG_TRACKER
+ 
+ 
++#ifdef KOBALTRAK_BUILD
++namespace kobaltrak {
++bool CreateNativeMixPluginFromSlot(OpenMPT::SNDMIXPLUGIN &mixPlugin, OpenMPT::CSoundFile &sndFile);
++}
++#endif
++
+ OPENMPT_NAMESPACE_BEGIN
+ 
+ 
+@@ -256,7 +262,13 @@ bool CreateMixPluginProc(SNDMIXPLUGIN &mixPlugin, CSoundFile &sndFile)
+ 	{
+ 		sndFile.m_PluginManager = std::make_unique<CVstPluginManager>();
+ 	}
+-	return sndFile.m_PluginManager->CreateMixPlugin(mixPlugin, sndFile);
++	if(sndFile.m_PluginManager->CreateMixPlugin(mixPlugin, sndFile))
++		return true;
++#ifdef KOBALTRAK_BUILD
++	return ::kobaltrak::CreateNativeMixPluginFromSlot(mixPlugin, sndFile);
++#else
++	return false;
++#endif
+ #endif // MODPLUG_TRACKER
+ }
+ 
+diff --git a/soundlib/plugins/dmo/I3DL2Reverb.cpp b/soundlib/plugins/dmo/I3DL2Reverb.cpp
+index 80d16df..dd856fd 100644
+--- a/soundlib/plugins/dmo/I3DL2Reverb.cpp
++++ b/soundlib/plugins/dmo/I3DL2Reverb.cpp
+@@ -372,6 +372,8 @@ void I3DL2Reverb::PositionChanged()
+ 
+ 	try
+ 	{
++		if(m_recalcParams || !(m_effectiveSampleRate > 0.0f))
++			RecalculateI3DL2ReverbParams();
+ 		uint32 sampleRate = static_cast<uint32>(m_effectiveSampleRate);
+ 		m_delayLines[0].Init(67, 5, sampleRate, m_delayTaps[0]);
+ 		m_delayLines[1].Init(62, 5, sampleRate, m_delayTaps[1]);
+diff --git a/soundlib/plugins/dmo/I3DL2Reverb.h b/soundlib/plugins/dmo/I3DL2Reverb.h
+index 6c40426..dc81d38 100644
+--- a/soundlib/plugins/dmo/I3DL2Reverb.h
++++ b/soundlib/plugins/dmo/I3DL2Reverb.h
+@@ -67,25 +67,25 @@ protected:
+ 	int32 m_program = 0;
+ 
+ 	// Calculated parameters
+-	uint32 m_quality;
+-	float m_effectiveSampleRate;
+-	float m_diffusion;
+-	float m_roomFilter;
+-	float m_ERLevel;
+-	float m_ReverbLevelL;
+-	float m_ReverbLevelR;
+-
+-	int32 m_delayTaps[15];	// 6*L + 6*R + LR + Early L + Early R
+-	int32 m_earlyTaps[2][6];
+-	float m_delayCoeffs[13][2];
++	uint32 m_quality = 0;
++	float m_effectiveSampleRate = 48000.0f;
++	float m_diffusion = 0.0f;
++	float m_roomFilter = 0.0f;
++	float m_ERLevel = 0.0f;
++	float m_ReverbLevelL = 0.0f;
++	float m_ReverbLevelR = 0.0f;
++
++	int32 m_delayTaps[15] = {};	// 6*L + 6*R + LR + Early L + Early R
++	int32 m_earlyTaps[2][6] = {};
++	float m_delayCoeffs[13][2] = {};
+ 
+ 	// State
+ 	DelayLine m_delayLines[19];
+-	float m_filterHist[19];
++	float m_filterHist[19] = {};
+ 
+ 	// Remaining frame for downsampled reverb
+-	float m_prevL;
+-	float m_prevR;
++	float m_prevL = 0.0f;
++	float m_prevR = 0.0f;
+ 	bool m_remain = false;
+ 
+ 	bool m_ok = false, m_recalcParams = true;

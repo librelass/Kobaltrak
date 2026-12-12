@@ -1,0 +1,25 @@
+name: Feature Request
+description: Suggest a tracker workflow improvement, format feature, or Linux integration idea
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What would you like Kobaltrak to do?
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Use Case / Motivation
+      description: How would this improve your tracker workflow?
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional Context
+      description: Reference behavior from OpenMPT, FastTracker II, Impulse Tracker, or other Linux audio tools if relevant.

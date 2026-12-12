@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect x="8" y="8" width="240" height="240" rx="44" fill="#1e1e2e" stroke="#89b4fa" stroke-width="10"/>
+  <rect x="28" y="28" width="200" height="200" rx="28" fill="#181825"/>
+  <!-- Tracker grid rows -->
+  <rect x="38" y="44" width="180" height="24" rx="4" fill="#252538"/>
+  <rect x="38" y="96" width="180" height="24" rx="4" fill="#313244"/>
+  <rect x="38" y="148" width="180" height="24" rx="4" fill="#252538"/>
+  <rect x="38" y="192" width="180" height="20" rx="4" fill="#252538"/>
+  <!-- Stylized K + blue tracker accent bars -->
+  <rect x="58" y="54" width="24" height="148" rx="6" fill="#89b4fa"/>
+  <polygon points="86,128 158,54 190,54 114,128 192,202 158,202" fill="#b4befe"/>
+  <!-- Note/Instrument/Effect color indicator pills -->
+  <rect x="170" y="118" width="28" height="10" rx="5" fill="#a6e3a1"/>
+  <rect x="170" y="134" width="28" height="10" rx="5" fill="#94e2d5"/>
+  <rect x="170" y="150" width="28" height="10" rx="5" fill="#fab387"/>
+</svg>

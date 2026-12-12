@@ -1,0 +1,40 @@
+diff --git a/misc/freetype/imgui_freetype.cpp b/misc/freetype/imgui_freetype.cpp
+index 029991b..2e4f76c 100644
+--- a/misc/freetype/imgui_freetype.cpp
++++ b/misc/freetype/imgui_freetype.cpp
+@@ -45,6 +45,7 @@
+ #include FT_MODULE_H            // <freetype/ftmodapi.h>
+ #include FT_GLYPH_H             // <freetype/ftglyph.h>
+ #include FT_SYNTHESIS_H         // <freetype/ftsynth.h>
++#include FT_MULTIPLE_MASTERS_H  // <freetype/ftmm.h>
+ 
+ // Handle LunaSVG and PlutoSVG
+ #if defined(IMGUI_ENABLE_FREETYPE_LUNASVG) && defined(IMGUI_ENABLE_FREETYPE_PLUTOSVG)
+@@ -197,6 +198,27 @@ namespace
+         // Convert to FreeType flags (NB: Bold and Oblique are processed separately)
+         UserFlags = cfg.FontBuilderFlags | extra_font_builder_flags;
+ 
++        // Kobaltrak extension: honor real OpenType variable-font 'wght' axis when encoded in bits 20..29
++        unsigned int varWeight = (UserFlags >> 20) & 0x3FFu;
++        if (varWeight >= 100 && varWeight <= 1000 && FT_HAS_MULTIPLE_MASTERS(Face))
++        {
++            FT_MM_Var* mmVar = nullptr;
++            if (FT_Get_MM_Var(Face, &mmVar) == 0 && mmVar != nullptr)
++            {
++                FT_Fixed coords[16];
++                FT_UInt nAxes = mmVar->num_axis < 16 ? mmVar->num_axis : 16;
++                for (FT_UInt a = 0; a < nAxes; ++a)
++                {
++                    if (mmVar->axis[a].tag == FT_MAKE_TAG('w', 'g', 'h', 't'))
++                        coords[a] = static_cast<FT_Fixed>(varWeight) << 16;
++                    else
++                        coords[a] = mmVar->axis[a].def;
++                }
++                FT_Set_Var_Design_Coordinates(Face, nAxes, coords);
++                FT_Done_MM_Var(ft_library, mmVar);
++            }
++        }
++
+         LoadFlags = 0;
+         if ((UserFlags & ImGuiFreeTypeBuilderFlags_Bitmap) == 0)
+             LoadFlags |= FT_LOAD_NO_BITMAP;

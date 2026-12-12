@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$SCRIPT_DIR/../.tools/zig/zig" cc -target x86_64-linux-gnu.2.31 -mcpu=x86_64 "$@"

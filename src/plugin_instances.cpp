@@ -1,0 +1,3378 @@
+#include "plugin_instances.h"
+
+#include "common/stdafx.h"
+#include "soundlib/Sndfile.h"
+#include "soundlib/plugins/PlugInterface.h"
+#include "soundlib/plugins/PluginManager.h"
+
+#include <clap/clap.h>
+#include "plugin_abi/lv2_abi.h"
+#include "plugin_abi/vst3_abi.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <poll.h>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace kobaltrak {
+
+using OpenMPT::int32;
+using OpenMPT::uint32;
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 1. Utility Helpers: String, Hex, Hashing, Lock-Free SPSC Ring Buffer
+// ---------------------------------------------------------------------------
+
+template <typename T, size_t Capacity>
+class SpscRing {
+public:
+    bool Push(const T& item) {
+        size_t w = m_write.load(std::memory_order_relaxed);
+        size_t next = (w + 1) % Capacity;
+        if (next == m_read.load(std::memory_order_acquire)) return false;
+        m_buf[w] = item;
+        m_write.store(next, std::memory_order_release);
+        return true;
+    }
+
+    bool Pop(T& out) {
+        size_t r = m_read.load(std::memory_order_relaxed);
+        if (r == m_write.load(std::memory_order_acquire)) return false;
+        out = m_buf[r];
+        m_read.store((r + 1) % Capacity, std::memory_order_release);
+        return true;
+    }
+
+    void Clear() {
+        m_read.store(m_write.load(std::memory_order_acquire), std::memory_order_release);
+    }
+
+private:
+    std::array<T, Capacity> m_buf{};
+    std::atomic<size_t> m_read{0};
+    std::atomic<size_t> m_write{0};
+};
+
+struct RawMidiMsg {
+    uint8_t data[3] = {0, 0, 0};
+    uint8_t size = 0;
+};
+
+struct QueuedParamMsg {
+    uint32_t paramId = 0;
+    uint32_t paramIndex = 0;
+    double plainOrNorm = 0.0;
+};
+
+std::string Utf16ToUtf8(const char16_t* s, size_t maxChars = 128) {
+    if (!s) return {};
+    std::string out;
+    for (size_t i = 0; i < maxChars && s[i] != 0; ++i) {
+        uint32_t cp = s[i];
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+void Utf8ToUtf16(const std::string& in, char16_t* out, size_t maxChars) {
+    if (!out || maxChars == 0) return;
+    size_t n = std::min(in.size(), maxChars - 1);
+    for (size_t i = 0; i < n; ++i) out[i] = static_cast<unsigned char>(in[i]);
+    out[n] = 0;
+}
+
+std::string BytesToHex(const char bytes[16]) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out(32, '0');
+    for (int i = 0; i < 16; ++i) {
+        unsigned char b = static_cast<unsigned char>(bytes[i]);
+        out[i * 2]     = kHex[(b >> 4) & 0xF];
+        out[i * 2 + 1] = kHex[b & 0xF];
+    }
+    return out;
+}
+
+bool HexToBytes16(const std::string& hex, char out[16]) {
+    if (hex.size() != 32) return false;
+    auto hv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (int i = 0; i < 16; ++i) {
+        int hi = hv(hex[i * 2]);
+        int lo = hv(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<char>((hi << 4) | lo);
+    }
+    return true;
+}
+
+void AppendU32LE(std::vector<std::byte>& out, uint32_t v) {
+    out.push_back(std::byte(v & 0xFF));
+    out.push_back(std::byte((v >> 8) & 0xFF));
+    out.push_back(std::byte((v >> 16) & 0xFF));
+    out.push_back(std::byte((v >> 24) & 0xFF));
+}
+
+bool ReadU32LE(const std::vector<std::byte>& in, size_t& pos, uint32_t& v) {
+    if (pos + 4 > in.size()) return false;
+    v = static_cast<uint32_t>(std::to_integer<uint8_t>(in[pos]))
+      | (static_cast<uint32_t>(std::to_integer<uint8_t>(in[pos + 1])) << 8)
+      | (static_cast<uint32_t>(std::to_integer<uint8_t>(in[pos + 2])) << 16)
+      | (static_cast<uint32_t>(std::to_integer<uint8_t>(in[pos + 3])) << 24);
+    pos += 4;
+    return true;
+}
+
+std::string FormatFloatClean(double v, const std::string& unit) {
+    char buf[64];
+    if (std::fabs(v) >= 100.0 || std::fabs(v - std::round(v)) < 1e-4) {
+        std::snprintf(buf, sizeof(buf), "%.1f", v);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f", v);
+    }
+    std::string s(buf);
+    if (!unit.empty()) {
+        s += " ";
+        s += unit;
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dynamic X11 Floating Window Host (dlopen libX11.so.6 — zero DT_NEEDED!)
+// ---------------------------------------------------------------------------
+
+class X11PluginWindow {
+public:
+    ~X11PluginWindow() { Destroy(); }
+
+    bool Create(const std::string& title, uint32_t width, uint32_t height) {
+        Destroy();
+        if (!LoadX11()) return false;
+        m_display = fn_XOpenDisplay(nullptr);
+        if (!m_display) return false;
+        int screen = fn_XDefaultScreen(m_display);
+        unsigned long root = fn_XRootWindow(m_display, screen);
+        unsigned long bg = 0x1e1e2eUL;
+        m_width = std::clamp<uint32_t>(width, 200, 2400);
+        m_height = std::clamp<uint32_t>(height, 120, 1600);
+        m_window = fn_XCreateSimpleWindow(m_display, root, 80, 80, m_width, m_height, 0, bg, bg);
+        if (!m_window) {
+            fn_XCloseDisplay(m_display);
+            m_display = nullptr;
+            return false;
+        }
+        fn_XStoreName(m_display, m_window, title.c_str());
+        m_wmDeleteAtom = fn_XInternAtom(m_display, "WM_DELETE_WINDOW", 0);
+        if (m_wmDeleteAtom) {
+            fn_XSetWMProtocols(m_display, m_window, &m_wmDeleteAtom, 1);
+        }
+        // StructureNotifyMask (1<<17)
+        fn_XSelectInput(m_display, m_window, (1L << 17));
+        fn_XMapWindow(m_display, m_window);
+        fn_XFlush(m_display);
+        m_closeRequested = false;
+        return true;
+    }
+
+    void Resize(uint32_t w, uint32_t h) {
+        if (!m_display || !m_window) return;
+        m_width = std::clamp<uint32_t>(w, 160, 2400);
+        m_height = std::clamp<uint32_t>(h, 100, 1600);
+        fn_XResizeWindow(m_display, m_window, m_width, m_height);
+        fn_XFlush(m_display);
+    }
+
+    // Returns true if window was closed by user
+    bool PumpEvents() {
+        if (!m_display || !m_window) return false;
+        alignas(8) unsigned char evBuf[192] = {};
+        while (fn_XPending(m_display) > 0) {
+            fn_XNextEvent(m_display, evBuf);
+            int evType = *reinterpret_cast<const int*>(evBuf);
+            // ClientMessage = 33; data.l[0] at offset 56 on x86-64 LP64 XClientMessageEvent
+            if (evType == 33) {
+                unsigned long atom = *reinterpret_cast<const unsigned long*>(evBuf + 56);
+                if (atom == m_wmDeleteAtom) {
+                    m_closeRequested = true;
+                }
+            }
+        }
+        fn_XFlush(m_display);
+        return m_closeRequested;
+    }
+
+    void Destroy() {
+        if (m_display && m_window) {
+            fn_XDestroyWindow(m_display, m_window);
+            fn_XFlush(m_display);
+        }
+        if (m_display) {
+            fn_XCloseDisplay(m_display);
+        }
+        m_display = nullptr;
+        m_window = 0;
+        m_closeRequested = false;
+    }
+
+    bool IsOpen() const { return m_display != nullptr && m_window != 0; }
+    unsigned long WindowId() const { return m_window; }
+
+private:
+    using PFN_XOpenDisplay = void* (*)(const char*);
+    using PFN_XCloseDisplay = int (*)(void*);
+    using PFN_XDefaultScreen = int (*)(void*);
+    using PFN_XRootWindow = unsigned long (*)(void*, int);
+    using PFN_XCreateSimpleWindow = unsigned long (*)(void*, unsigned long, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
+    using PFN_XDestroyWindow = int (*)(void*, unsigned long);
+    using PFN_XMapWindow = int (*)(void*, unsigned long);
+    using PFN_XResizeWindow = int (*)(void*, unsigned long, unsigned int, unsigned int);
+    using PFN_XStoreName = int (*)(void*, unsigned long, const char*);
+    using PFN_XInternAtom = unsigned long (*)(void*, const char*, int);
+    using PFN_XSetWMProtocols = int (*)(void*, unsigned long, unsigned long*, int);
+    using PFN_XSelectInput = int (*)(void*, unsigned long, long);
+    using PFN_XFlush = int (*)(void*);
+    using PFN_XPending = int (*)(void*);
+    using PFN_XNextEvent = int (*)(void*, void*);
+
+    static bool LoadX11() {
+        static bool attempted = false;
+        static bool ok = false;
+        if (attempted) return ok;
+        attempted = true;
+        void* h = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = dlopen("libX11.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) return false;
+        fn_XOpenDisplay = reinterpret_cast<PFN_XOpenDisplay>(dlsym(h, "XOpenDisplay"));
+        fn_XCloseDisplay = reinterpret_cast<PFN_XCloseDisplay>(dlsym(h, "XCloseDisplay"));
+        fn_XDefaultScreen = reinterpret_cast<PFN_XDefaultScreen>(dlsym(h, "XDefaultScreen"));
+        fn_XRootWindow = reinterpret_cast<PFN_XRootWindow>(dlsym(h, "XRootWindow"));
+        fn_XCreateSimpleWindow = reinterpret_cast<PFN_XCreateSimpleWindow>(dlsym(h, "XCreateSimpleWindow"));
+        fn_XDestroyWindow = reinterpret_cast<PFN_XDestroyWindow>(dlsym(h, "XDestroyWindow"));
+        fn_XMapWindow = reinterpret_cast<PFN_XMapWindow>(dlsym(h, "XMapWindow"));
+        fn_XResizeWindow = reinterpret_cast<PFN_XResizeWindow>(dlsym(h, "XResizeWindow"));
+        fn_XStoreName = reinterpret_cast<PFN_XStoreName>(dlsym(h, "XStoreName"));
+        fn_XInternAtom = reinterpret_cast<PFN_XInternAtom>(dlsym(h, "XInternAtom"));
+        fn_XSetWMProtocols = reinterpret_cast<PFN_XSetWMProtocols>(dlsym(h, "XSetWMProtocols"));
+        fn_XSelectInput = reinterpret_cast<PFN_XSelectInput>(dlsym(h, "XSelectInput"));
+        fn_XFlush = reinterpret_cast<PFN_XFlush>(dlsym(h, "XFlush"));
+        fn_XPending = reinterpret_cast<PFN_XPending>(dlsym(h, "XPending"));
+        fn_XNextEvent = reinterpret_cast<PFN_XNextEvent>(dlsym(h, "XNextEvent"));
+        ok = (fn_XOpenDisplay && fn_XCloseDisplay && fn_XDefaultScreen && fn_XRootWindow &&
+              fn_XCreateSimpleWindow && fn_XDestroyWindow && fn_XMapWindow && fn_XResizeWindow &&
+              fn_XStoreName && fn_XInternAtom && fn_XSetWMProtocols && fn_XSelectInput &&
+              fn_XFlush && fn_XPending && fn_XNextEvent);
+        return ok;
+    }
+
+    static inline PFN_XOpenDisplay fn_XOpenDisplay = nullptr;
+    static inline PFN_XCloseDisplay fn_XCloseDisplay = nullptr;
+    static inline PFN_XDefaultScreen fn_XDefaultScreen = nullptr;
+    static inline PFN_XRootWindow fn_XRootWindow = nullptr;
+    static inline PFN_XCreateSimpleWindow fn_XCreateSimpleWindow = nullptr;
+    static inline PFN_XDestroyWindow fn_XDestroyWindow = nullptr;
+    static inline PFN_XMapWindow fn_XMapWindow = nullptr;
+    static inline PFN_XResizeWindow fn_XResizeWindow = nullptr;
+    static inline PFN_XStoreName fn_XStoreName = nullptr;
+    static inline PFN_XInternAtom fn_XInternAtom = nullptr;
+    static inline PFN_XSetWMProtocols fn_XSetWMProtocols = nullptr;
+    static inline PFN_XSelectInput fn_XSelectInput = nullptr;
+    static inline PFN_XFlush fn_XFlush = nullptr;
+    static inline PFN_XPending fn_XPending = nullptr;
+    static inline PFN_XNextEvent fn_XNextEvent = nullptr;
+
+    void* m_display = nullptr;
+    unsigned long m_window = 0;
+    unsigned long m_wmDeleteAtom = 0;
+    uint32_t m_width = 640;
+    uint32_t m_height = 400;
+    bool m_closeRequested = false;
+};
+
+// ---------------------------------------------------------------------------
+// 3. Static OpenMPT VSTPluginLib Factories for Native Formats
+// ---------------------------------------------------------------------------
+
+std::mutex& FactoryListMutex() {
+    static std::mutex m;
+    return m;
+}
+
+OpenMPT::VSTPluginLib& GetFormatFactory(PluginInfo::Format fmt) {
+    static OpenMPT::VSTPluginLib s_clap(nullptr, true, OpenMPT::mpt::PathString(), OpenMPT::mpt::PathString::FromUTF8("CLAP"));
+    static OpenMPT::VSTPluginLib s_lv2(nullptr, true, OpenMPT::mpt::PathString(), OpenMPT::mpt::PathString::FromUTF8("LV2"));
+    static OpenMPT::VSTPluginLib s_vst3(nullptr, true, OpenMPT::mpt::PathString(), OpenMPT::mpt::PathString::FromUTF8("VST3"));
+    if (fmt == PluginInfo::LV2) return s_lv2;
+    if (fmt == PluginInfo::VST3) return s_vst3;
+    return s_clap;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Shared Base Class: KobaltrakMixPlugin (OpenMPT IMidiPlugin + INativeMixPlugin)
+// ---------------------------------------------------------------------------
+
+class KobaltrakMixPlugin : public OpenMPT::IMidiPlugin, public INativeMixPlugin {
+public:
+    KobaltrakMixPlugin(OpenMPT::VSTPluginLib& factory, OpenMPT::CSoundFile& sndFile,
+                       OpenMPT::SNDMIXPLUGIN& mixStruct, PluginInfo::Format fmt,
+                       std::string id, std::string path, std::string name, std::string vendor,
+                       bool isInstrument)
+        : OpenMPT::IMidiPlugin(factory, sndFile, mixStruct)
+        , m_format(fmt)
+        , m_id(std::move(id))
+        , m_path(std::move(path))
+        , m_name(std::move(name))
+        , m_vendor(std::move(vendor))
+        , m_isInstrument(isInstrument) {
+        m_mixBuffer.Initialize(2, 2);
+    }
+
+    ~KobaltrakMixPlugin() override {
+        std::lock_guard<std::mutex> lk(FactoryListMutex());
+        m_Factory.RemovePluginInstanceFromList(*this);
+    }
+
+    PluginInfo::Format NativeFormat() const override { return m_format; }
+    std::string PluginId() const override { return m_id; }
+    std::string PluginPath() const override { return m_path; }
+    std::string PluginName() const override { return m_name; }
+    std::string PluginVendor() const override { return m_vendor; }
+
+    int32 GetUID() const override { return static_cast<int32>(HashPluginId(m_id)); }
+    int32 GetVersion() const override { return 1; }
+    void Idle() override { PumpNativeGui(); }
+
+    bool IsInstrument() const override { return m_isInstrument; }
+    bool CanRecieveMidiEvents() override { return true; }
+    bool ShouldProcessSilence() override { return true; }
+    int GetNumInputChannels() const override { return m_numInChn; }
+    int GetNumOutputChannels() const override { return m_numOutChn; }
+
+    bool MidiSend(mpt::const_byte_span midiData) override {
+        if (midiData.empty()) return true;
+        RawMidiMsg msg;
+        msg.size = static_cast<uint8_t>(std::min<size_t>(3, midiData.size()));
+        for (uint8_t i = 0; i < msg.size; ++i) {
+            msg.data[i] = std::to_integer<uint8_t>(midiData[i]);
+        }
+        m_midiQueue.Push(msg);
+        ResetSilence();
+        return true;
+    }
+
+    void SendRawMidi(uint8_t status, uint8_t data1, uint8_t data2) override {
+        RawMidiMsg msg;
+        msg.data[0] = status;
+        msg.data[1] = data1;
+        msg.data[2] = data2;
+        msg.size = ((status & 0xF0) == 0xC0 || (status & 0xF0) == 0xD0) ? 2 : 3;
+        m_midiQueue.Push(msg);
+        ResetSilence();
+    }
+
+    void HardAllNotesOff() override {
+        for (uint8_t ch = 0; ch < 16; ++ch) {
+            SendRawMidi(static_cast<uint8_t>(0xB0 | ch), 123, 0); // All Notes Off
+            SendRawMidi(static_cast<uint8_t>(0xB0 | ch), 120, 0); // All Sound Off
+        }
+    }
+
+    void SaveAllParameters() override {
+        if (!m_pMixStruct) return;
+        NativeStateEnvelope env;
+        env.format = m_format;
+        env.path = m_path;
+        env.id = m_id;
+        env.nativeState = SaveNativeStateBytes();
+        m_pMixStruct->pluginData = EncodeNativeStateEnvelope(env);
+    }
+
+    void RestoreAllParameters(int32 program) override {
+        (void)program;
+        if (!m_pMixStruct || m_pMixStruct->pluginData.empty()) return;
+        NativeStateEnvelope env;
+        if (DecodeNativeStateEnvelope(m_pMixStruct->pluginData, env) && !env.nativeState.empty()) {
+            LoadNativeStateBytes(env.nativeState);
+        }
+    }
+
+    bool ProgramsAreChunks() const override { return true; }
+
+    int32 GetNumPrograms() const override { return 0; }
+    int32 GetCurrentProgram() override { return 0; }
+    void SetCurrentProgram(int32) override {}
+    std::vector<std::string> QueryPrograms() override { return {}; }
+
+protected:
+    virtual std::vector<uint8_t> SaveNativeStateBytes() = 0;
+    virtual bool LoadNativeStateBytes(const std::vector<uint8_t>& bytes) = 0;
+
+    PluginInfo::Format m_format;
+    std::string m_id;
+    std::string m_path;
+    std::string m_name;
+    std::string m_vendor;
+    bool m_isInstrument = false;
+    int m_numInChn = 2;
+    int m_numOutChn = 2;
+    SpscRing<RawMidiMsg, 512> m_midiQueue;
+    SpscRing<QueuedParamMsg, 256> m_paramQueue;
+};
+
+// ---------------------------------------------------------------------------
+// 5. Native CLAP Plugin Host Implementation (Refcounted Module Registry)
+// ---------------------------------------------------------------------------
+
+struct SharedClapModule {
+    std::string key;
+    void* dlHandle = nullptr;
+    const clap_plugin_entry_t* entry = nullptr;
+    const clap_plugin_factory_t* factory = nullptr;
+    int refCount = 0;
+};
+
+std::mutex& ClapModuleMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, std::unique_ptr<SharedClapModule>>& ClapModuleMap() {
+    static std::unordered_map<std::string, std::unique_ptr<SharedClapModule>> map;
+    return map;
+}
+
+SharedClapModule* AcquireClapModule(const std::string& path, std::string& outError) {
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(path, ec);
+    std::string key = (!ec && !canon.empty()) ? canon.string() : path;
+
+    std::lock_guard<std::mutex> lk(ClapModuleMutex());
+    auto& map = ClapModuleMap();
+    auto it = map.find(key);
+    if (it != map.end()) {
+        ++it->second->refCount;
+        return it->second.get();
+    }
+
+    void* handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) {
+        outError = std::string("dlopen failed for CLAP: ") + (dlerror() ? dlerror() : path);
+        return nullptr;
+    }
+    auto* entry = static_cast<const clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
+    if (!entry || !entry->init || !entry->get_factory) {
+        dlclose(handle);
+        outError = "Invalid CLAP entry symbol in " + path;
+        return nullptr;
+    }
+    if (!entry->init(path.c_str())) {
+        dlclose(handle);
+        outError = "clap_entry.init() failed for " + path;
+        return nullptr;
+    }
+    auto* factory = static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
+    if (!factory || !factory->get_plugin_count || !factory->get_plugin_descriptor || !factory->create_plugin) {
+        if (entry->deinit) entry->deinit();
+        dlclose(handle);
+        outError = "CLAP plugin factory missing in " + path;
+        return nullptr;
+    }
+
+    auto mod = std::make_unique<SharedClapModule>();
+    mod->key = key;
+    mod->dlHandle = handle;
+    mod->entry = entry;
+    mod->factory = factory;
+    mod->refCount = 1;
+    SharedClapModule* raw = mod.get();
+    map.emplace(key, std::move(mod));
+    return raw;
+}
+
+void ReleaseClapModule(SharedClapModule* mod) {
+    if (!mod) return;
+    std::lock_guard<std::mutex> lk(ClapModuleMutex());
+    auto& map = ClapModuleMap();
+    auto it = map.find(mod->key);
+    if (it == map.end()) return;
+    if (--it->second->refCount <= 0) {
+        if (it->second->entry && it->second->entry->deinit) it->second->entry->deinit();
+        if (it->second->dlHandle) dlclose(it->second->dlHandle);
+        map.erase(it);
+    }
+}
+
+class ClapMixPlugin final : public KobaltrakMixPlugin {
+public:
+    static ClapMixPlugin* Create(const PluginInfo& info, OpenMPT::SNDMIXPLUGIN& mixPlugin,
+                                 OpenMPT::CSoundFile& sndFile, std::string& outError) {
+        SharedClapModule* mod = AcquireClapModule(info.path, outError);
+        if (!mod) return nullptr;
+        const clap_plugin_factory_t* factory = mod->factory;
+
+        uint32_t cnt = factory->get_plugin_count(factory);
+        const clap_plugin_descriptor_t* chosen = nullptr;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const clap_plugin_descriptor_t* d = factory->get_plugin_descriptor(factory, i);
+            if (!d || !d->id) continue;
+            if (info.id.empty() || info.id == d->id) {
+                chosen = d;
+                break;
+            }
+        }
+        if (!chosen && cnt > 0) chosen = factory->get_plugin_descriptor(factory, 0);
+        if (!chosen || !chosen->id) {
+            ReleaseClapModule(mod);
+            outError = "No matching CLAP plugin descriptor found in " + info.path;
+            return nullptr;
+        }
+
+        bool isInst = info.isInstrument;
+        if (chosen->features) {
+            for (const char* const* f = chosen->features; *f; ++f) {
+                if (std::string(*f) == CLAP_PLUGIN_FEATURE_INSTRUMENT) isInst = true;
+            }
+        }
+        std::string pname = (chosen->name && chosen->name[0]) ? chosen->name : info.name;
+        std::string pvendor = (chosen->vendor && chosen->vendor[0]) ? chosen->vendor : info.vendor;
+
+        auto* inst = new ClapMixPlugin(
+            GetFormatFactory(PluginInfo::CLAP), sndFile, mixPlugin,
+            mod, chosen->id, info.path, pname, pvendor, isInst
+        );
+        if (!inst->InitClap(factory, outError)) {
+            delete inst;
+            return nullptr;
+        }
+        return inst;
+    }
+
+    ~ClapMixPlugin() override {
+        CloseNativeGui();
+        Suspend();
+        if (m_plugin) {
+            m_plugin->destroy(m_plugin);
+            m_plugin = nullptr;
+        }
+        ReleaseClapModule(m_module);
+        m_module = nullptr;
+    }
+
+    uint32 GetLatency() const override {
+        if (m_extLatency && m_extLatency->get && m_plugin) {
+            return m_extLatency->get(m_plugin);
+        }
+        return 0;
+    }
+
+    OpenMPT::PlugParamIndex GetNumParameters() const override {
+        return static_cast<OpenMPT::PlugParamIndex>(m_paramMeta.size());
+    }
+
+    OpenMPT::PlugParamValue GetParameter(OpenMPT::PlugParamIndex nIndex) override {
+        if (nIndex >= m_paramMeta.size()) return 0.0f;
+        const auto& pm = m_paramMeta[nIndex];
+        double val = pm.defaultVal;
+        if (m_extParams && m_extParams->get_value && m_plugin) {
+            m_extParams->get_value(m_plugin, pm.id, &val);
+        }
+        double range = pm.maxVal - pm.minVal;
+        if (range <= 1e-12) return 0.0f;
+        return static_cast<float>(std::clamp((val - pm.minVal) / range, 0.0, 1.0));
+    }
+
+    void SetParameter(OpenMPT::PlugParamIndex paramIndex, OpenMPT::PlugParamValue paramValue,
+                      OpenMPT::PlayState* = nullptr, OpenMPT::CHANNELINDEX = OpenMPT::CHANNELINDEX_INVALID) override {
+        SetNormalizedParameter(paramIndex, paramValue);
+    }
+
+    std::vector<PluginParamSnapshot> QueryParameters() override {
+        std::lock_guard<std::mutex> lk(m_metaMutex);
+        std::vector<PluginParamSnapshot> out;
+        out.reserve(m_paramMeta.size());
+        for (uint32_t i = 0; i < m_paramMeta.size(); ++i) {
+            const auto& pm = m_paramMeta[i];
+            PluginParamSnapshot ps;
+            ps.index = i;
+            ps.id = pm.id;
+            ps.name = pm.name;
+            ps.minPlain = pm.minVal;
+            ps.maxPlain = pm.maxVal;
+            ps.isStepped = pm.isStepped;
+            ps.isToggle = pm.isStepped && std::fabs((pm.maxVal - pm.minVal) - 1.0) < 1e-4;
+            ps.stepCount = pm.isStepped ? static_cast<int>(std::round(pm.maxVal - pm.minVal)) : 0;
+            ps.isReadOnly = pm.isReadOnly;
+
+            double cur = pm.cachedPlain;
+            bool isPending = (i < m_paramPendingCount.load(std::memory_order_acquire) &&
+                              m_paramPendingFlush && m_paramPendingFlush[i].load(std::memory_order_acquire));
+            if (!isPending && m_extParams && m_extParams->get_value && m_plugin) {
+                double got = cur;
+                if (m_extParams->get_value(m_plugin, pm.id, &got)) cur = got;
+            }
+            double range = pm.maxVal - pm.minVal;
+            ps.normalizedValue = (range > 1e-12) ? static_cast<float>(std::clamp((cur - pm.minVal) / range, 0.0, 1.0)) : 0.0f;
+            ps.defaultNormalized = (range > 1e-12) ? static_cast<float>(std::clamp((pm.defaultVal - pm.minVal) / range, 0.0, 1.0)) : 0.0f;
+
+            char txt[128] = {};
+            if (m_extParams && m_extParams->value_to_text && m_plugin &&
+                m_extParams->value_to_text(m_plugin, pm.id, cur, txt, sizeof(txt))) {
+                ps.displayValue = txt;
+            } else {
+                ps.displayValue = FormatFloatClean(cur, "");
+            }
+            out.push_back(std::move(ps));
+        }
+        return out;
+    }
+
+    bool SetNormalizedParameter(uint32_t paramIndex, float normVal) override {
+        double plain = 0.0;
+        clap_id pid = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_metaMutex);
+            if (paramIndex >= m_paramMeta.size()) return false;
+            auto& pm = m_paramMeta[paramIndex];
+            float n = std::clamp(normVal, 0.0f, 1.0f);
+            plain = pm.minVal + double(n) * (pm.maxVal - pm.minVal);
+            if (pm.isStepped) plain = std::round(plain);
+            pm.cachedPlain = plain;
+            if (paramIndex < m_paramPendingCount.load(std::memory_order_acquire) && m_paramPendingFlush) {
+                m_paramPendingFlush[paramIndex].store(true, std::memory_order_release);
+            }
+            pid = pm.id;
+        }
+        m_paramQueue.Push({pid, paramIndex, plain});
+        // Flush immediately when song transport isn't actively calling Process(),
+        // per CLAP spec (stop_processing -> flush) so get_value() and state::save() stay in sync!
+        if (!m_isSongPlaying && m_extParams && m_extParams->flush && m_plugin) {
+            if (m_processingActive.exchange(false, std::memory_order_acq_rel)) {
+                m_plugin->stop_processing(m_plugin);
+            }
+            FlushQueuedParamsMainThread();
+        }
+        return true;
+    }
+
+    bool ResetParameterToDefault(uint32_t paramIndex) override {
+        float defNorm = 0.0f;
+        {
+            std::lock_guard<std::mutex> lk(m_metaMutex);
+            if (paramIndex >= m_paramMeta.size()) return false;
+            const auto& pm = m_paramMeta[paramIndex];
+            double range = pm.maxVal - pm.minVal;
+            defNorm = (range > 1e-12) ? static_cast<float>(std::clamp((pm.defaultVal - pm.minVal) / range, 0.0, 1.0)) : 0.0f;
+        }
+        return SetNormalizedParameter(paramIndex, defNorm);
+    }
+
+    void Resume() override {
+        if (!m_plugin) return;
+        double sr = static_cast<double>(std::max<uint32_t>(8000, m_SndFile.GetSampleRate()));
+        if (m_activated && std::fabs(sr - m_sampleRate) > 1.0) {
+            Suspend();
+        }
+        if (!m_activated) {
+            m_sampleRate = sr;
+            if (m_plugin->activate(m_plugin, sr, 1, MIXBUFFERSIZE)) {
+                m_activated = true;
+            }
+        }
+        if (m_activated && !m_processingActive.load(std::memory_order_acquire)) {
+            if (m_plugin->start_processing(m_plugin)) {
+                m_processingActive.store(true, std::memory_order_release);
+            }
+        }
+        m_isResumed = m_activated;
+    }
+
+    void Suspend() override {
+        if (!m_plugin) return;
+        if (m_processingActive.exchange(false, std::memory_order_acq_rel)) {
+            m_plugin->stop_processing(m_plugin);
+        }
+        if (m_activated) {
+            m_plugin->deactivate(m_plugin);
+            m_activated = false;
+        }
+        m_isResumed = false;
+    }
+
+    void PositionChanged() override {
+        if (m_plugin && m_activated) {
+            m_plugin->reset(m_plugin);
+        }
+    }
+
+    void Process(float* pOutL, float* pOutR, uint32 numFrames) override {
+        if (!m_plugin || !m_mixBuffer.Ok() || numFrames == 0) return;
+        if (!m_activated || !m_processingActive.load(std::memory_order_acquire)) {
+            Resume();
+            if (!m_activated) return;
+        }
+
+        // Gather input events (MIDI + Parameter changes) — pre-reserved, zero RT heap allocation
+        m_inEventsStorage.clear();
+        m_inEventPtrs.clear();
+
+        const size_t pendCnt = m_paramPendingCount.load(std::memory_order_acquire);
+        QueuedParamMsg pm;
+        while (m_paramQueue.Pop(pm)) {
+            if (pm.paramIndex < pendCnt && m_paramPendingFlush) {
+                m_paramPendingFlush[pm.paramIndex].store(false, std::memory_order_release);
+            }
+            if (m_inEventsStorage.size() >= kMaxClapEvents) continue;
+            ClapEventUnion u{};
+            u.param.header.size = sizeof(clap_event_param_value_t);
+            u.param.header.time = 0;
+            u.param.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            u.param.header.type = CLAP_EVENT_PARAM_VALUE;
+            u.param.header.flags = 0;
+            u.param.param_id = pm.paramId;
+            u.param.cookie = nullptr;
+            u.param.note_id = -1;
+            u.param.port_index = -1;
+            u.param.channel = -1;
+            u.param.key = -1;
+            u.param.value = pm.plainOrNorm;
+            m_inEventsStorage.push_back(u);
+        }
+
+        const bool useClapNotes = m_supportsClapNotes || !m_supportsMidiNotes;
+        RawMidiMsg mm;
+        while (m_midiQueue.Pop(mm)) {
+            if (m_inEventsStorage.size() >= kMaxClapEvents) continue;
+            uint8_t st = mm.data[0] & 0xF0;
+            int16_t ch = mm.data[0] & 0x0F;
+            bool isNoteOn = (st == 0x90 && mm.data[2] > 0);
+            bool isNoteOff = (st == 0x80 || (st == 0x90 && mm.data[2] == 0));
+
+            if (useClapNotes && (isNoteOn || isNoteOff)) {
+                ClapEventUnion u{};
+                u.note.header.size = sizeof(clap_event_note_t);
+                u.note.header.time = 0;
+                u.note.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+                u.note.header.type = isNoteOn ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
+                u.note.header.flags = 0;
+                u.note.note_id = -1;
+                u.note.port_index = 0;
+                u.note.channel = ch;
+                u.note.key = mm.data[1];
+                u.note.velocity = double(mm.data[2]) / 127.0;
+                m_inEventsStorage.push_back(u);
+            } else {
+                // Emit raw MIDI for CC/PitchBend/ProgramChange, or for plugins using CLAP_NOTE_DIALECT_MIDI only
+                ClapEventUnion um{};
+                um.midi.header.size = sizeof(clap_event_midi_t);
+                um.midi.header.time = 0;
+                um.midi.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+                um.midi.header.type = CLAP_EVENT_MIDI;
+                um.midi.header.flags = 0;
+                um.midi.port_index = 0;
+                um.midi.data[0] = mm.data[0];
+                um.midi.data[1] = mm.data[1];
+                um.midi.data[2] = mm.data[2];
+                m_inEventsStorage.push_back(um);
+            }
+        }
+
+        for (const auto& u : m_inEventsStorage) {
+            m_inEventPtrs.push_back(&u.header);
+        }
+
+        clap_input_events_t inEvents{};
+        inEvents.ctx = &m_inEventPtrs;
+        inEvents.size = [](const clap_input_events_t* list) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<const std::vector<const clap_event_header_t*>*>(list->ctx)->size());
+        };
+        inEvents.get = [](const clap_input_events_t* list, uint32_t idx) -> const clap_event_header_t* {
+            const auto& v = *static_cast<const std::vector<const clap_event_header_t*>*>(list->ctx);
+            return (idx < v.size()) ? v[idx] : nullptr;
+        };
+
+        clap_output_events_t outEvents{};
+        outEvents.ctx = this;
+        outEvents.try_push = [](const clap_output_events_t*, const clap_event_header_t*) -> bool {
+            return true;
+        };
+
+        float* inPtrs[2] = { m_mixBuffer.GetInputBuffer(0), m_mixBuffer.GetInputBuffer(1) };
+        float* outPtrs[2] = { m_mixBuffer.GetOutputBuffer(0), m_mixBuffer.GetOutputBuffer(1) };
+        std::memset(outPtrs[0], 0, numFrames * sizeof(float));
+        std::memset(outPtrs[1], 0, numFrames * sizeof(float));
+
+        clap_audio_buffer_t inBuf{};
+        inBuf.data32 = inPtrs;
+        inBuf.channel_count = static_cast<uint32_t>(std::max(0, m_numInChn));
+        inBuf.latency = 0;
+        inBuf.constant_mask = 0;
+
+        clap_audio_buffer_t outBuf{};
+        outBuf.data32 = outPtrs;
+        outBuf.channel_count = static_cast<uint32_t>(std::max(1, m_numOutChn));
+        outBuf.latency = 0;
+        outBuf.constant_mask = 0;
+
+        clap_event_transport_t transport{};
+        transport.header.size = sizeof(clap_event_transport_t);
+        transport.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+        transport.header.type = CLAP_EVENT_TRANSPORT;
+        transport.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_TIME_SIGNATURE |
+                          (m_isSongPlaying ? CLAP_TRANSPORT_IS_PLAYING : 0);
+        transport.tempo = m_SndFile.GetCurrentBPM();
+        transport.tsig_num = 4;
+        transport.tsig_denom = 4;
+
+        clap_process_t proc{};
+        proc.steady_time = m_steadyTime;
+        proc.frames_count = numFrames;
+        proc.transport = &transport;
+        proc.audio_inputs = (m_numInChn > 0) ? &inBuf : nullptr;
+        proc.audio_inputs_count = (m_numInChn > 0) ? 1 : 0;
+        proc.audio_outputs = &outBuf;
+        proc.audio_outputs_count = 1;
+        proc.in_events = &inEvents;
+        proc.out_events = &outEvents;
+
+        m_plugin->process(m_plugin, &proc);
+        m_steadyTime += numFrames;
+
+        if (m_numOutChn == 1) {
+            std::memcpy(outPtrs[1], outPtrs[0], numFrames * sizeof(float));
+        }
+
+        ProcessMixOps(pOutL, pOutR, outPtrs[0], outPtrs[1], numFrames);
+    }
+
+    bool HasNativeGui() const override {
+        if (!m_extGui || !m_plugin || !m_extGui->is_api_supported) return false;
+        return m_extGui->is_api_supported(m_plugin, CLAP_WINDOW_API_X11, false);
+    }
+
+    bool IsNativeGuiOpen() const override { return m_guiCreated && m_x11Win.IsOpen(); }
+
+    bool OpenNativeGui(const std::string& title) override {
+        if (!HasNativeGui()) return false;
+        if (IsNativeGuiOpen()) return true;
+        if (!m_extGui->create(m_plugin, CLAP_WINDOW_API_X11, false)) return false;
+        m_guiCreated = true;
+
+        uint32_t w = 640, h = 420;
+        if (m_extGui->get_size) m_extGui->get_size(m_plugin, &w, &h);
+        if (!m_x11Win.Create(title, w, h)) {
+            m_extGui->destroy(m_plugin);
+            m_guiCreated = false;
+            return false;
+        }
+        clap_window_t win{};
+        win.api = CLAP_WINDOW_API_X11;
+        win.x11 = m_x11Win.WindowId();
+        if (!m_extGui->set_parent(m_plugin, &win)) {
+            m_x11Win.Destroy();
+            m_extGui->destroy(m_plugin);
+            m_guiCreated = false;
+            return false;
+        }
+        if (m_extGui->show) m_extGui->show(m_plugin);
+        return true;
+    }
+
+    void CloseNativeGui() override {
+        if (m_guiCreated && m_extGui && m_plugin) {
+            if (m_extGui->hide) m_extGui->hide(m_plugin);
+            if (m_extGui->destroy) m_extGui->destroy(m_plugin);
+        }
+        m_guiCreated = false;
+        m_x11Win.Destroy();
+    }
+
+    void PumpNativeGui() override {
+        if (m_callbackRequested.exchange(false, std::memory_order_acq_rel) && m_plugin && m_plugin->on_main_thread) {
+            m_plugin->on_main_thread(m_plugin);
+        }
+        if (IsNativeGuiOpen()) {
+            if (m_x11Win.PumpEvents()) {
+                CloseNativeGui();
+            }
+        }
+    }
+
+protected:
+    std::vector<uint8_t> SaveNativeStateBytes() override {
+        std::vector<uint8_t> out;
+        if (!m_extState || !m_extState->save || !m_plugin) return out;
+        if (!m_isSongPlaying && m_extParams && m_extParams->flush) {
+            if (m_processingActive.exchange(false, std::memory_order_acq_rel)) {
+                m_plugin->stop_processing(m_plugin);
+            }
+            FlushQueuedParamsMainThread();
+        }
+        clap_ostream_t os{};
+        os.ctx = &out;
+        os.write = [](const clap_ostream_t* s, const void* buf, uint64_t sz) -> int64_t {
+            auto* v = static_cast<std::vector<uint8_t>*>(s->ctx);
+            const auto* b = static_cast<const uint8_t*>(buf);
+            v->insert(v->end(), b, b + sz);
+            return static_cast<int64_t>(sz);
+        };
+        m_extState->save(m_plugin, &os);
+        return out;
+    }
+
+    bool LoadNativeStateBytes(const std::vector<uint8_t>& bytes) override {
+        if (!m_extState || !m_extState->load || !m_plugin || bytes.empty()) return false;
+        struct MemRead { const std::vector<uint8_t>* data; size_t pos; };
+        MemRead mr{&bytes, 0};
+        clap_istream_t is{};
+        is.ctx = &mr;
+        is.read = [](const clap_istream_t* s, void* buf, uint64_t sz) -> int64_t {
+            auto* r = static_cast<MemRead*>(s->ctx);
+            if (r->pos >= r->data->size()) return 0;
+            size_t avail = std::min<size_t>(static_cast<size_t>(sz), r->data->size() - r->pos);
+            std::memcpy(buf, r->data->data() + r->pos, avail);
+            r->pos += avail;
+            return static_cast<int64_t>(avail);
+        };
+        bool ok = m_extState->load(m_plugin, &is);
+        if (ok) RefreshParamMetadata();
+        return ok;
+    }
+
+private:
+    union ClapEventUnion {
+        clap_event_header_t header;
+        clap_event_note_t note;
+        clap_event_midi_t midi;
+        clap_event_param_value_t param;
+    };
+
+    static constexpr size_t kMaxClapEvents = 1024;
+
+    struct ClapParamMeta {
+        clap_id id = 0;
+        std::string name;
+        double minVal = 0.0;
+        double maxVal = 1.0;
+        double defaultVal = 0.0;
+        double cachedPlain = 0.0;
+        bool isStepped = false;
+        bool isReadOnly = false;
+    };
+
+    ClapMixPlugin(OpenMPT::VSTPluginLib& factory, OpenMPT::CSoundFile& sndFile,
+                  OpenMPT::SNDMIXPLUGIN& mixStruct, SharedClapModule* mod,
+                  std::string id, std::string path,
+                  std::string name, std::string vendor, bool isInst)
+        : KobaltrakMixPlugin(factory, sndFile, mixStruct, PluginInfo::CLAP,
+                             std::move(id), std::move(path), std::move(name), std::move(vendor), isInst)
+        , m_module(mod) {
+        m_inEventsStorage.reserve(kMaxClapEvents);
+        m_inEventPtrs.reserve(kMaxClapEvents);
+        m_host.clap_version = CLAP_VERSION_INIT;
+        m_host.host_data = this;
+        m_host.name = "Kobaltrak";
+        m_host.vendor = "Kobaltrak Contributors";
+        m_host.url = "https://github.com/kobaltrak/kobaltrak";
+        m_host.version = "1.32.12.00";
+        m_host.get_extension = &ClapMixPlugin::HostGetExtension;
+        m_host.request_restart = [](const clap_host_t*) {};
+        m_host.request_process = [](const clap_host_t*) {};
+        m_host.request_callback = [](const clap_host_t* h) {
+            if (h && h->host_data) {
+                static_cast<ClapMixPlugin*>(h->host_data)->m_callbackRequested.store(true, std::memory_order_release);
+            }
+        };
+    }
+
+    static const void* HostGetExtension(const clap_host_t*, const char* extId) {
+        if (!extId) return nullptr;
+        static const clap_host_params_t s_hostParams = {
+            [](const clap_host_t*, clap_param_rescan_flags) {},
+            [](const clap_host_t*, clap_id, clap_param_clear_flags) {},
+            [](const clap_host_t*) {}
+        };
+        static const clap_host_state_t s_hostState = {
+            [](const clap_host_t*) {}
+        };
+        static const clap_host_gui_t s_hostGui = {
+            [](const clap_host_t*) {},
+            [](const clap_host_t* h, uint32_t w, uint32_t hh) -> bool {
+                if (h && h->host_data) {
+                    static_cast<ClapMixPlugin*>(h->host_data)->m_x11Win.Resize(w, hh);
+                    return true;
+                }
+                return false;
+            },
+            [](const clap_host_t*) -> bool { return true; },
+            [](const clap_host_t*) -> bool { return true; },
+            [](const clap_host_t* h, bool) {
+                if (h && h->host_data) {
+                    static_cast<ClapMixPlugin*>(h->host_data)->CloseNativeGui();
+                }
+            }
+        };
+        static const clap_host_log_t s_hostLog = {
+            [](const clap_host_t*, clap_log_severity, const char*) {}
+        };
+        static const clap_host_latency_t s_hostLatency = {
+            [](const clap_host_t*) {}
+        };
+        if (std::strcmp(extId, CLAP_EXT_PARAMS) == 0) return &s_hostParams;
+        if (std::strcmp(extId, CLAP_EXT_STATE) == 0) return &s_hostState;
+        if (std::strcmp(extId, CLAP_EXT_GUI) == 0) return &s_hostGui;
+        if (std::strcmp(extId, CLAP_EXT_LOG) == 0) return &s_hostLog;
+        if (std::strcmp(extId, CLAP_EXT_LATENCY) == 0) return &s_hostLatency;
+        return nullptr;
+    }
+
+    bool InitClap(const clap_plugin_factory_t* factory, std::string& outError) {
+        m_plugin = factory->create_plugin(factory, &m_host, m_id.c_str());
+        if (!m_plugin) {
+            outError = "CLAP create_plugin returned null for " + m_id;
+            return false;
+        }
+        if (!m_plugin->init(m_plugin)) {
+            outError = "CLAP plugin->init() failed for " + m_id;
+            return false;
+        }
+        if (m_plugin->get_extension) {
+            m_extParams  = static_cast<const clap_plugin_params_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_PARAMS));
+            m_extState   = static_cast<const clap_plugin_state_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_STATE));
+            m_extGui     = static_cast<const clap_plugin_gui_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_GUI));
+            m_extLatency = static_cast<const clap_plugin_latency_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_LATENCY));
+            m_extAudio   = static_cast<const clap_plugin_audio_ports_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_AUDIO_PORTS));
+        }
+
+        if (m_extAudio && m_extAudio->count && m_extAudio->get) {
+            uint32_t inC = m_extAudio->count(m_plugin, true);
+            uint32_t outC = m_extAudio->count(m_plugin, false);
+            if (inC > 0) {
+                clap_audio_port_info_t pi{};
+                if (m_extAudio->get(m_plugin, 0, true, &pi)) m_numInChn = std::clamp<int>(pi.channel_count, 0, 2);
+            } else {
+                m_numInChn = 0;
+            }
+            if (outC > 0) {
+                clap_audio_port_info_t pi{};
+                if (m_extAudio->get(m_plugin, 0, false, &pi)) m_numOutChn = std::clamp<int>(pi.channel_count, 1, 2);
+            }
+        }
+        if (m_plugin->get_extension) {
+            auto* extNotePorts = static_cast<const clap_plugin_note_ports_t*>(
+                m_plugin->get_extension(m_plugin, CLAP_EXT_NOTE_PORTS));
+            if (extNotePorts && extNotePorts->count && extNotePorts->get) {
+                if (extNotePorts->count(m_plugin, true) > 0) {
+                    clap_note_port_info_t npi{};
+                    if (extNotePorts->get(m_plugin, 0, true, &npi)) {
+                        m_supportsClapNotes = (npi.supported_dialects & CLAP_NOTE_DIALECT_CLAP) != 0;
+                        m_supportsMidiNotes = (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI) != 0;
+                    }
+                }
+            }
+        }
+        RefreshParamMetadata();
+        Resume();
+        return true;
+    }
+
+    void RefreshParamMetadata() {
+        std::lock_guard<std::mutex> lk(m_metaMutex);
+        m_paramMeta.clear();
+        m_paramPendingCount.store(0, std::memory_order_release);
+        if (!m_extParams || !m_extParams->count || !m_extParams->get_info || !m_plugin) return;
+        uint32_t cnt = m_extParams->count(m_plugin);
+        m_paramMeta.reserve(cnt);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            clap_param_info_t pi{};
+            if (!m_extParams->get_info(m_plugin, i, &pi)) continue;
+            if (pi.flags & CLAP_PARAM_IS_HIDDEN) continue;
+            ClapParamMeta pm;
+            pm.id = pi.id;
+            pm.name = pi.name[0] ? std::string(pi.name) : ("Param " + std::to_string(i));
+            pm.minVal = pi.min_value;
+            pm.maxVal = pi.max_value;
+            pm.defaultVal = pi.default_value;
+            pm.cachedPlain = pi.default_value;
+            if (m_extParams->get_value) m_extParams->get_value(m_plugin, pi.id, &pm.cachedPlain);
+            pm.isStepped = (pi.flags & CLAP_PARAM_IS_STEPPED) != 0;
+            pm.isReadOnly = (pi.flags & CLAP_PARAM_IS_READONLY) != 0;
+            m_paramMeta.push_back(std::move(pm));
+        }
+        m_paramPendingFlush = std::make_unique<std::atomic<bool>[]>(m_paramMeta.size());
+        for (size_t i = 0; i < m_paramMeta.size(); ++i) {
+            m_paramPendingFlush[i].store(false, std::memory_order_relaxed);
+        }
+        m_paramPendingCount.store(m_paramMeta.size(), std::memory_order_release);
+    }
+
+    void FlushQueuedParamsMainThread() {
+        std::vector<ClapEventUnion> evs;
+        const size_t pendCnt = m_paramPendingCount.load(std::memory_order_acquire);
+        QueuedParamMsg pm;
+        while (m_paramQueue.Pop(pm)) {
+            if (pm.paramIndex < pendCnt && m_paramPendingFlush) {
+                m_paramPendingFlush[pm.paramIndex].store(false, std::memory_order_release);
+            }
+            ClapEventUnion u{};
+            u.param.header.size = sizeof(clap_event_param_value_t);
+            u.param.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+            u.param.header.type = CLAP_EVENT_PARAM_VALUE;
+            u.param.param_id = pm.paramId;
+            u.param.note_id = -1;
+            u.param.port_index = -1;
+            u.param.channel = -1;
+            u.param.key = -1;
+            u.param.value = pm.plainOrNorm;
+            evs.push_back(u);
+        }
+        if (evs.empty()) return;
+        std::vector<const clap_event_header_t*> ptrs;
+        for (const auto& e : evs) ptrs.push_back(&e.header);
+        clap_input_events_t in{};
+        in.ctx = &ptrs;
+        in.size = [](const clap_input_events_t* l) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<const std::vector<const clap_event_header_t*>*>(l->ctx)->size());
+        };
+        in.get = [](const clap_input_events_t* l, uint32_t i) -> const clap_event_header_t* {
+            const auto& v = *static_cast<const std::vector<const clap_event_header_t*>*>(l->ctx);
+            return (i < v.size()) ? v[i] : nullptr;
+        };
+        clap_output_events_t out{};
+        out.try_push = [](const clap_output_events_t*, const clap_event_header_t*) -> bool { return true; };
+        m_extParams->flush(m_plugin, &in, &out);
+    }
+
+    SharedClapModule* m_module = nullptr;
+    clap_host_t m_host{};
+    const clap_plugin_t* m_plugin = nullptr;
+    const clap_plugin_params_t* m_extParams = nullptr;
+    const clap_plugin_state_t* m_extState = nullptr;
+    const clap_plugin_gui_t* m_extGui = nullptr;
+    const clap_plugin_latency_t* m_extLatency = nullptr;
+    const clap_plugin_audio_ports_t* m_extAudio = nullptr;
+    bool m_supportsClapNotes = true;
+    bool m_supportsMidiNotes = false;
+
+    mutable std::mutex m_metaMutex;
+    std::vector<ClapParamMeta> m_paramMeta;
+    std::unique_ptr<std::atomic<bool>[]> m_paramPendingFlush;
+    std::atomic<size_t> m_paramPendingCount{0};
+    std::vector<ClapEventUnion> m_inEventsStorage;
+    std::vector<const clap_event_header_t*> m_inEventPtrs;
+
+    bool m_activated = false;
+    std::atomic<bool> m_processingActive{false};
+    std::atomic<bool> m_callbackRequested{false};
+    double m_sampleRate = 48000.0;
+    int64_t m_steadyTime = 0;
+
+    bool m_guiCreated = false;
+    X11PluginWindow m_x11Win;
+};
+
+// ---------------------------------------------------------------------------
+// 6. Lightweight Pure-C++ LV2 Turtle (.ttl) Bundle Parser
+// ---------------------------------------------------------------------------
+
+struct TtlTokenizer {
+    std::string src;
+    size_t pos = 0;
+
+    void SkipWsAndComments() {
+        while (pos < src.size()) {
+            char c = src[pos];
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                ++pos;
+            } else if (c == '#') {
+                while (pos < src.size() && src[pos] != '\n') ++pos;
+            } else {
+                break;
+            }
+        }
+    }
+
+    std::string Next() {
+        SkipWsAndComments();
+        if (pos >= src.size()) return {};
+        char c = src[pos];
+        if (c == '<') {
+            size_t start = pos++;
+            while (pos < src.size() && src[pos] != '>') ++pos;
+            if (pos < src.size()) ++pos;
+            return src.substr(start, pos - start);
+        }
+        if (c == '"') {
+            bool triple = (pos + 2 < src.size() && src[pos + 1] == '"' && src[pos + 2] == '"');
+            if (triple) {
+                pos += 3;
+                size_t start = pos;
+                while (pos + 2 < src.size() && !(src[pos] == '"' && src[pos + 1] == '"' && src[pos + 2] == '"')) ++pos;
+                std::string val = src.substr(start, pos - start);
+                if (pos + 2 < src.size()) pos += 3;
+                return "\"" + val + "\"";
+            }
+            ++pos;
+            std::string val = "\"";
+            while (pos < src.size() && src[pos] != '"') {
+                if (src[pos] == '\\' && pos + 1 < src.size()) {
+                    ++pos;
+                    val.push_back(src[pos++]);
+                } else {
+                    val.push_back(src[pos++]);
+                }
+            }
+            if (pos < src.size()) ++pos;
+            val.push_back('"');
+            // Skip optional language tag @en or datatype ^^xsd:...
+            if (pos < src.size() && src[pos] == '@') {
+                while (pos < src.size() && !std::isspace(static_cast<unsigned char>(src[pos])) &&
+                       src[pos] != ';' && src[pos] != ',' && src[pos] != '.' && src[pos] != ']') ++pos;
+            } else if (pos + 1 < src.size() && src[pos] == '^' && src[pos + 1] == '^') {
+                pos += 2;
+                Next();
+            }
+            return val;
+        }
+        if (c == '[' || c == ']' || c == '(' || c == ')' || c == ';' || c == ',') {
+            ++pos;
+            return std::string(1, c);
+        }
+        if (c == '.' && (pos + 1 >= src.size() || std::isspace(static_cast<unsigned char>(src[pos + 1])) ||
+                         src[pos + 1] == '#' || src[pos + 1] == ']')) {
+            ++pos;
+            return ".";
+        }
+        size_t start = pos;
+        while (pos < src.size()) {
+            char ch = src[pos];
+            if (std::isspace(static_cast<unsigned char>(ch)) || ch == ';' || ch == ',' ||
+                ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == '#' || ch == '<' || ch == '"') {
+                break;
+            }
+            if (ch == '.' && (pos + 1 >= src.size() || std::isspace(static_cast<unsigned char>(src[pos + 1])) ||
+                              src[pos + 1] == ';' || src[pos + 1] == ',' || src[pos + 1] == ']')) {
+                break;
+            }
+            ++pos;
+        }
+        return src.substr(start, pos - start);
+    }
+};
+
+std::string Unquote(const std::string& tok) {
+    if (tok.size() >= 2 && tok.front() == '"' && tok.back() == '"') return tok.substr(1, tok.size() - 2);
+    if (tok.size() >= 2 && tok.front() == '<' && tok.back() == '>') return tok.substr(1, tok.size() - 2);
+    return tok;
+}
+
+std::string ResolveTtlUri(const std::string& tok, const std::unordered_map<std::string, std::string>& prefixes) {
+    if (tok.empty()) return {};
+    if (tok.front() == '<' && tok.back() == '>') return tok.substr(1, tok.size() - 2);
+    auto col = tok.find(':');
+    if (col != std::string::npos) {
+        std::string pfx = tok.substr(0, col);
+        auto it = prefixes.find(pfx);
+        if (it != prefixes.end()) return it->second + tok.substr(col + 1);
+    }
+    return tok;
+}
+
+std::string ReadTextFileStr(const fs::path& p) {
+    std::ifstream in(p);
+    if (!in.is_open()) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+void ParsePortBlankNode(const std::vector<std::string>& toks, size_t& i,
+                        const std::unordered_map<std::string, std::string>& pfx,
+                        Lv2PortDesc& port) {
+    // Assumes toks[i] == "["
+    ++i;
+    bool isInput = false, isOutput = false;
+    bool isAudio = false, isControl = false, isAtom = false;
+    std::string curPred;
+    while (i < toks.size() && toks[i] != "]") {
+        const std::string& t = toks[i];
+        if (t == ";") { curPred.clear(); ++i; continue; }
+        if (t == ",") { ++i; continue; }
+        if (curPred.empty()) {
+            curPred = (t == "a") ? "rdf:type" : ResolveTtlUri(t, pfx);
+            ++i;
+            continue;
+        }
+        // Object token
+        if (t == "[") {
+            // Nested blank node: e.g. lv2:scalePoint [ rdfs:label "..."; rdf:value 1.0 ]
+            bool isScale = (curPred.find("scalePoint") != std::string::npos);
+            Lv2ScalePoint sp;
+            std::string subPred;
+            ++i;
+            int depth = 1;
+            while (i < toks.size() && depth > 0) {
+                if (toks[i] == "[") { ++depth; ++i; continue; }
+                if (toks[i] == "]") { --depth; ++i; continue; }
+                if (depth == 1) {
+                    if (toks[i] == ";") { subPred.clear(); ++i; continue; }
+                    if (toks[i] == ",") { ++i; continue; }
+                    if (subPred.empty()) {
+                        subPred = ResolveTtlUri(toks[i], pfx);
+                        ++i;
+                        continue;
+                    }
+                    if (isScale) {
+                        if (subPred.find("label") != std::string::npos) sp.label = Unquote(toks[i]);
+                        else if (subPred.find("value") != std::string::npos) sp.value = std::strtof(toks[i].c_str(), nullptr);
+                    }
+                }
+                ++i;
+            }
+            if (isScale && !sp.label.empty()) port.scalePoints.push_back(std::move(sp));
+            continue;
+        }
+
+        std::string objResolved = ResolveTtlUri(t, pfx);
+        if (curPred == "rdf:type" || curPred.find("#type") != std::string::npos) {
+            if (objResolved.find("InputPort") != std::string::npos) isInput = true;
+            else if (objResolved.find("OutputPort") != std::string::npos) isOutput = true;
+            else if (objResolved.find("AudioPort") != std::string::npos) isAudio = true;
+            else if (objResolved.find("ControlPort") != std::string::npos) isControl = true;
+            else if (objResolved.find("AtomPort") != std::string::npos) isAtom = true;
+        } else if (curPred.find("#index") != std::string::npos) {
+            port.index = static_cast<uint32_t>(std::strtoul(t.c_str(), nullptr, 10));
+        } else if (curPred.find("#symbol") != std::string::npos && curPred.find("units") == std::string::npos) {
+            port.symbol = Unquote(t);
+        } else if (curPred.find("#name") != std::string::npos) {
+            port.name = Unquote(t);
+        } else if (curPred.find("#minimum") != std::string::npos) {
+            port.minVal = std::strtof(t.c_str(), nullptr);
+        } else if (curPred.find("#maximum") != std::string::npos) {
+            port.maxVal = std::strtof(t.c_str(), nullptr);
+        } else if (curPred.find("#default") != std::string::npos) {
+            port.defaultVal = std::strtof(t.c_str(), nullptr);
+        } else if (curPred.find("portProperty") != std::string::npos) {
+            if (objResolved.find("toggled") != std::string::npos) port.isToggle = true;
+            if (objResolved.find("integer") != std::string::npos) port.isInteger = true;
+            if (objResolved.find("logarithmic") != std::string::npos) port.isLogarithmic = true;
+            if (objResolved.find("enumeration") != std::string::npos) port.isEnumeration = true;
+        } else if (curPred.find("units#unit") != std::string::npos) {
+            auto hash = objResolved.rfind('#');
+            if (hash != std::string::npos) port.unit = objResolved.substr(hash + 1);
+        }
+        ++i;
+    }
+    if (i < toks.size() && toks[i] == "]") ++i;
+
+    if (isAudio && isInput) port.kind = Lv2PortDesc::AudioIn;
+    else if (isAudio && isOutput) port.kind = Lv2PortDesc::AudioOut;
+    else if (isControl && isInput) port.kind = Lv2PortDesc::ControlIn;
+    else if (isControl && isOutput) port.kind = Lv2PortDesc::ControlOut;
+    else if (isAtom && isInput) port.kind = Lv2PortDesc::AtomIn;
+    else if (isAtom && isOutput) port.kind = Lv2PortDesc::AtomOut;
+}
+
+void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
+                  std::map<std::string, Lv2PluginDesc>& plugins,
+                  std::vector<fs::path>& seeAlsoFiles) {
+    std::string content = ReadTextFileStr(ttlPath);
+    if (content.empty()) return;
+
+    TtlTokenizer tk{content, 0};
+    std::vector<std::string> toks;
+    while (true) {
+        std::string t = tk.Next();
+        if (t.empty()) break;
+        toks.push_back(std::move(t));
+    }
+
+    std::unordered_map<std::string, std::string> pfx;
+    size_t i = 0;
+    while (i < toks.size()) {
+        if (toks[i] == "@prefix" && i + 3 < toks.size()) {
+            std::string name = toks[i + 1];
+            if (!name.empty() && name.back() == ':') name.pop_back();
+            pfx[name] = Unquote(toks[i + 2]);
+            i += 3;
+            if (i < toks.size() && toks[i] == ".") ++i;
+            continue;
+        }
+        if (toks[i] == "@base" && i + 2 < toks.size()) {
+            i += 2;
+            if (i < toks.size() && toks[i] == ".") ++i;
+            continue;
+        }
+
+        // Subject
+        std::string subj = ResolveTtlUri(toks[i++], pfx);
+        std::string curPred;
+        while (i < toks.size() && toks[i] != ".") {
+            if (toks[i] == ";") { curPred.clear(); ++i; continue; }
+            if (toks[i] == ",") { ++i; continue; }
+            if (curPred.empty()) {
+                curPred = (toks[i] == "a") ? "rdf:type" : ResolveTtlUri(toks[i], pfx);
+                ++i;
+                continue;
+            }
+            if (toks[i] == "[") {
+                if (curPred.find("#port") != std::string::npos) {
+                    Lv2PortDesc port;
+                    ParsePortBlankNode(toks, i, pfx, port);
+                    auto& pl = plugins[subj];
+                    pl.uri = subj;
+                    pl.bundleDir = bundleDir;
+                    pl.ports.push_back(std::move(port));
+                } else {
+                    // Check for maintainer [ foaf:name "..." ]
+                    bool isMaint = (curPred.find("maintainer") != std::string::npos);
+                    int depth = 1;
+                    ++i;
+                    std::string subPred;
+                    while (i < toks.size() && depth > 0) {
+                        if (toks[i] == "[") { ++depth; ++i; continue; }
+                        if (toks[i] == "]") { --depth; ++i; continue; }
+                        if (depth == 1 && isMaint) {
+                            if (toks[i] == ";") { subPred.clear(); ++i; continue; }
+                            if (subPred.empty()) { subPred = ResolveTtlUri(toks[i], pfx); ++i; continue; }
+                            if (subPred.find("name") != std::string::npos) {
+                                plugins[subj].vendor = Unquote(toks[i]);
+                            }
+                        }
+                        ++i;
+                    }
+                }
+                continue;
+            }
+
+            std::string objTok = toks[i++];
+            std::string objUri = ResolveTtlUri(objTok, pfx);
+            if (curPred == "rdf:type" || curPred.find("#type") != std::string::npos) {
+                if (objUri.find("Plugin") != std::string::npos && subj.find("://") != std::string::npos) {
+                    auto& pl = plugins[subj];
+                    pl.uri = subj;
+                    pl.bundleDir = bundleDir;
+                    if (objUri.find("InstrumentPlugin") != std::string::npos ||
+                        objUri.find("GeneratorPlugin") != std::string::npos) {
+                        pl.isInstrument = true;
+                    }
+                }
+            } else if (curPred.find("lv2core#binary") != std::string::npos || curPred.find(":binary") != std::string::npos) {
+                std::string rel = Unquote(objTok);
+                fs::path bin = fs::path(bundleDir) / rel;
+                auto& pl = plugins[subj];
+                pl.uri = subj;
+                pl.bundleDir = bundleDir;
+                pl.binaryPath = bin.string();
+            } else if (curPred.find("seeAlso") != std::string::npos) {
+                std::string rel = Unquote(objTok);
+                fs::path nextTtl = fs::path(bundleDir) / rel;
+                if (fs::exists(nextTtl)) seeAlsoFiles.push_back(nextTtl);
+            } else if (curPred.find("doap") != std::string::npos && curPred.find("name") != std::string::npos) {
+                if (subj.find("://") != std::string::npos) {
+                    plugins[subj].name = Unquote(objTok);
+                }
+            } else if (curPred.find("foaf") != std::string::npos && curPred.find("name") != std::string::npos) {
+                if (plugins.count(subj) && plugins[subj].vendor.empty()) {
+                    plugins[subj].vendor = Unquote(objTok);
+                }
+            }
+        }
+        if (i < toks.size() && toks[i] == ".") ++i;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Native LV2 Plugin Host Implementation
+// ---------------------------------------------------------------------------
+
+class Lv2MixPlugin final : public KobaltrakMixPlugin {
+public:
+    static Lv2MixPlugin* Create(const PluginInfo& info, OpenMPT::SNDMIXPLUGIN& mixPlugin,
+                                OpenMPT::CSoundFile& sndFile, std::string& outError) {
+        auto descs = ParseLv2Bundle(info.path);
+        if (descs.empty()) {
+            outError = "No LV2 plugins found in bundle: " + info.path;
+            return nullptr;
+        }
+        const Lv2PluginDesc* chosen = nullptr;
+        for (const auto& d : descs) {
+            if (info.id.empty() || d.uri == info.id) {
+                chosen = &d;
+                break;
+            }
+        }
+        if (!chosen) chosen = &descs.front();
+        if (chosen->binaryPath.empty() || !fs::exists(chosen->binaryPath)) {
+            outError = "LV2 binary missing for " + chosen->uri;
+            return nullptr;
+        }
+
+        void* handle = dlopen(chosen->binaryPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) {
+            outError = std::string("dlopen failed for LV2: ") + (dlerror() ? dlerror() : chosen->binaryPath);
+            return nullptr;
+        }
+        auto fn = reinterpret_cast<LV2_Descriptor_Function>(dlsym(handle, "lv2_descriptor"));
+        if (!fn) {
+            dlclose(handle);
+            outError = "Missing lv2_descriptor symbol in " + chosen->binaryPath;
+            return nullptr;
+        }
+
+        const LV2_Descriptor* matchedDesc = nullptr;
+        for (uint32_t idx = 0; ; ++idx) {
+            const LV2_Descriptor* d = fn(idx);
+            if (!d) break;
+            if (d->URI && chosen->uri == d->URI) {
+                matchedDesc = d;
+                break;
+            }
+        }
+        if (!matchedDesc) {
+            dlclose(handle);
+            outError = "LV2 URI not exported by binary: " + chosen->uri;
+            return nullptr;
+        }
+
+        std::string pname = chosen->name.empty() ? info.name : chosen->name;
+        std::string pvendor = chosen->vendor.empty() ? info.vendor : chosen->vendor;
+        auto* inst = new Lv2MixPlugin(
+            GetFormatFactory(PluginInfo::LV2), sndFile, mixPlugin,
+            handle, matchedDesc, *chosen, pname, pvendor
+        );
+        if (!inst->InitLv2(outError)) {
+            delete inst;
+            return nullptr;
+        }
+        return inst;
+    }
+
+    ~Lv2MixPlugin() override {
+        Suspend();
+        if (m_handle && m_desc && m_desc->cleanup) {
+            m_desc->cleanup(m_handle);
+            m_handle = nullptr;
+        }
+        if (m_dlHandle) dlclose(m_dlHandle);
+    }
+
+    uint32 GetLatency() const override { return 0; }
+
+    OpenMPT::PlugParamIndex GetNumParameters() const override {
+        return static_cast<OpenMPT::PlugParamIndex>(m_controlIndices.size());
+    }
+
+    OpenMPT::PlugParamValue GetParameter(OpenMPT::PlugParamIndex nIndex) override {
+        if (nIndex >= m_controlIndices.size()) return 0.0f;
+        size_t portPos = m_controlIndices[nIndex];
+        const auto& pd = m_meta.ports[portPos];
+        float v = m_controlValues[nIndex].load(std::memory_order_acquire);
+        return PlainToNorm(pd, v);
+    }
+
+    void SetParameter(OpenMPT::PlugParamIndex paramIndex, OpenMPT::PlugParamValue paramValue,
+                      OpenMPT::PlayState* = nullptr, OpenMPT::CHANNELINDEX = OpenMPT::CHANNELINDEX_INVALID) override {
+        SetNormalizedParameter(paramIndex, paramValue);
+    }
+
+    std::vector<PluginParamSnapshot> QueryParameters() override {
+        std::vector<PluginParamSnapshot> out;
+        out.reserve(m_controlIndices.size());
+        for (uint32_t i = 0; i < m_controlIndices.size(); ++i) {
+            const auto& pd = m_meta.ports[m_controlIndices[i]];
+            float cur = m_controlValues[i].load(std::memory_order_acquire);
+            PluginParamSnapshot ps;
+            ps.index = i;
+            ps.id = pd.index;
+            ps.name = pd.name.empty() ? pd.symbol : pd.name;
+            ps.unit = pd.unit;
+            ps.minPlain = pd.minVal;
+            ps.maxPlain = pd.maxVal;
+            ps.normalizedValue = PlainToNorm(pd, cur);
+            ps.defaultNormalized = PlainToNorm(pd, pd.defaultVal);
+            ps.isToggle = pd.isToggle;
+            ps.isStepped = pd.isToggle || pd.isInteger || pd.isEnumeration;
+            ps.stepCount = ps.isStepped ? static_cast<int>(std::round(pd.maxVal - pd.minVal)) : 0;
+            ps.isReadOnly = (pd.kind == Lv2PortDesc::ControlOut);
+
+            // Check scale points for human-readable display
+            std::string matchedScale;
+            for (const auto& sp : pd.scalePoints) {
+                if (std::fabs(sp.value - cur) < 1e-3f) {
+                    matchedScale = sp.label;
+                    break;
+                }
+            }
+            if (!matchedScale.empty()) ps.displayValue = matchedScale;
+            else if (pd.isToggle) ps.displayValue = (cur >= 0.5f) ? "On" : "Off";
+            else ps.displayValue = FormatFloatClean(cur, pd.unit);
+            out.push_back(std::move(ps));
+        }
+        return out;
+    }
+
+    bool SetNormalizedParameter(uint32_t paramIndex, float normVal) override {
+        if (paramIndex >= m_controlIndices.size()) return false;
+        const auto& pd = m_meta.ports[m_controlIndices[paramIndex]];
+        if (pd.kind == Lv2PortDesc::ControlOut) return false;
+        float plain = NormToPlain(pd, std::clamp(normVal, 0.0f, 1.0f));
+        m_controlValues[paramIndex].store(plain, std::memory_order_release);
+        return true;
+    }
+
+    bool ResetParameterToDefault(uint32_t paramIndex) override {
+        if (paramIndex >= m_controlIndices.size()) return false;
+        const auto& pd = m_meta.ports[m_controlIndices[paramIndex]];
+        m_controlValues[paramIndex].store(pd.defaultVal, std::memory_order_release);
+        return true;
+    }
+
+    void Resume() override {
+        if (!m_handle || !m_desc) return;
+        double sr = static_cast<double>(std::max<uint32_t>(8000, m_SndFile.GetSampleRate()));
+        if (std::fabs(sr - m_sampleRate) > 1.0) {
+            // Re-instantiate at new sample rate
+            Suspend();
+            if (m_desc->cleanup) m_desc->cleanup(m_handle);
+            m_handle = nullptr;
+            std::string err;
+            InstantiateHandle(sr, err);
+        }
+        if (m_handle && !m_activated) {
+            if (m_desc->activate) m_desc->activate(m_handle);
+            m_activated = true;
+        }
+        m_isResumed = m_activated;
+    }
+
+    void Suspend() override {
+        if (m_handle && m_desc && m_activated) {
+            if (m_desc->deactivate) m_desc->deactivate(m_handle);
+        }
+        m_activated = false;
+        m_isResumed = false;
+    }
+
+    void PositionChanged() override {}
+
+    void Process(float* pOutL, float* pOutR, uint32 numFrames) override {
+        if (!m_handle || !m_desc || !m_desc->run || !m_mixBuffer.Ok() || numFrames == 0) return;
+        if (!m_activated) Resume();
+        if (!m_handle) return;
+
+        // Copy atomic control values into LV2 connected float storage
+        for (size_t i = 0; i < m_controlStorage.size(); ++i) {
+            if (m_meta.ports[m_controlIndices[i]].kind == Lv2PortDesc::ControlIn) {
+                m_controlStorage[i] = m_controlValues[i].load(std::memory_order_acquire);
+            }
+        }
+
+        // Fill Atom Sequence MIDI input buffer
+        if (m_hasAtomIn) {
+            auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(m_atomInBuf.data());
+            seq->atom.type = m_uridAtomSequence;
+            seq->atom.size = sizeof(LV2_Atom_Sequence_Body);
+            seq->body.unit = 0;
+            seq->body.pad = 0;
+
+            size_t writeOff = sizeof(LV2_Atom_Sequence);
+            RawMidiMsg mm;
+            while (m_midiQueue.Pop(mm)) {
+                size_t evSize = sizeof(LV2_Atom_Event) + mm.size;
+                size_t padded = (evSize + 7) & ~size_t(7);
+                if (writeOff + padded > m_atomInBuf.size()) break;
+                auto* ev = reinterpret_cast<LV2_Atom_Event*>(m_atomInBuf.data() + writeOff);
+                ev->time.frames = 0;
+                ev->body.size = mm.size;
+                ev->body.type = m_uridMidiEvent;
+                std::memcpy(reinterpret_cast<uint8_t*>(ev) + sizeof(LV2_Atom_Event), mm.data, mm.size);
+                writeOff += padded;
+                seq->atom.size = static_cast<uint32_t>(writeOff - sizeof(LV2_Atom));
+            }
+        }
+        if (m_hasAtomOut) {
+            auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(m_atomOutBuf.data());
+            seq->atom.type = m_uridAtomChunk;
+            seq->atom.size = static_cast<uint32_t>(m_atomOutBuf.size() - sizeof(LV2_Atom));
+        }
+
+        float* outL = m_mixBuffer.GetOutputBuffer(0);
+        float* outR = m_mixBuffer.GetOutputBuffer(1);
+        std::memset(outL, 0, numFrames * sizeof(float));
+        std::memset(outR, 0, numFrames * sizeof(float));
+
+        m_desc->run(m_handle, numFrames);
+
+        // Reflect control outputs back to atomics
+        for (size_t i = 0; i < m_controlStorage.size(); ++i) {
+            if (m_meta.ports[m_controlIndices[i]].kind == Lv2PortDesc::ControlOut) {
+                m_controlValues[i].store(m_controlStorage[i], std::memory_order_release);
+            }
+        }
+
+        if (m_numOutChn == 1) {
+            std::memcpy(outR, outL, numFrames * sizeof(float));
+        }
+        ProcessMixOps(pOutL, pOutR, outL, outR, numFrames);
+    }
+
+    bool HasNativeGui() const override { return false; }
+    bool IsNativeGuiOpen() const override { return false; }
+    bool OpenNativeGui(const std::string&) override { return false; }
+    void CloseNativeGui() override {}
+    void PumpNativeGui() override {}
+
+protected:
+    std::vector<uint8_t> SaveNativeStateBytes() override {
+        // Format: uint32 count + [uint32 portIdx, float value]
+        std::vector<uint8_t> out;
+        uint32_t cnt = static_cast<uint32_t>(m_controlIndices.size());
+        auto pushU32 = [&](uint32_t v) {
+            for (int b = 0; b < 4; ++b) out.push_back(static_cast<uint8_t>((v >> (b * 8)) & 0xFF));
+        };
+        pushU32(cnt);
+        for (size_t i = 0; i < m_controlIndices.size(); ++i) {
+            pushU32(m_meta.ports[m_controlIndices[i]].index);
+            float f = m_controlValues[i].load(std::memory_order_acquire);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, 4);
+            pushU32(bits);
+        }
+        return out;
+    }
+
+    bool LoadNativeStateBytes(const std::vector<uint8_t>& bytes) override {
+        if (bytes.size() < 4) return false;
+        auto readU32 = [&](size_t off) -> uint32_t {
+            return uint32_t(bytes[off]) | (uint32_t(bytes[off + 1]) << 8) |
+                   (uint32_t(bytes[off + 2]) << 16) | (uint32_t(bytes[off + 3]) << 24);
+        };
+        uint32_t cnt = readU32(0);
+        size_t pos = 4;
+        for (uint32_t k = 0; k < cnt && pos + 8 <= bytes.size(); ++k) {
+            uint32_t pIdx = readU32(pos); pos += 4;
+            uint32_t bits = readU32(pos); pos += 4;
+            float val = 0.0f;
+            std::memcpy(&val, &bits, 4);
+            for (size_t i = 0; i < m_controlIndices.size(); ++i) {
+                if (m_meta.ports[m_controlIndices[i]].index == pIdx) {
+                    const auto& pd = m_meta.ports[m_controlIndices[i]];
+                    m_controlValues[i].store(std::clamp(val, pd.minVal, pd.maxVal), std::memory_order_release);
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+private:
+    static float PlainToNorm(const Lv2PortDesc& pd, float plain) {
+        if (pd.maxVal <= pd.minVal + 1e-9f) return 0.0f;
+        if (pd.isLogarithmic && pd.minVal > 0.0f && pd.maxVal > pd.minVal) {
+            float p = std::clamp(plain, pd.minVal, pd.maxVal);
+            return std::clamp(std::log(p / pd.minVal) / std::log(pd.maxVal / pd.minVal), 0.0f, 1.0f);
+        }
+        return std::clamp((plain - pd.minVal) / (pd.maxVal - pd.minVal), 0.0f, 1.0f);
+    }
+
+    static float NormToPlain(const Lv2PortDesc& pd, float norm) {
+        float v = pd.minVal;
+        if (pd.isLogarithmic && pd.minVal > 0.0f && pd.maxVal > pd.minVal) {
+            v = pd.minVal * std::pow(pd.maxVal / pd.minVal, norm);
+        } else {
+            v = pd.minVal + norm * (pd.maxVal - pd.minVal);
+        }
+        if (pd.isToggle) v = (norm >= 0.5f) ? 1.0f : 0.0f;
+        else if (pd.isInteger || pd.isEnumeration) v = std::round(v);
+        return std::clamp(v, pd.minVal, pd.maxVal);
+    }
+
+    LV2_URID MapUrid(const char* uri) {
+        if (!uri) return 0;
+        std::lock_guard<std::mutex> lk(m_uridMutex);
+        auto it = m_uriToId.find(uri);
+        if (it != m_uriToId.end()) return it->second;
+        LV2_URID id = static_cast<LV2_URID>(m_idToUri.size() + 1);
+        m_idToUri.push_back(uri);
+        m_uriToId[uri] = id;
+        return id;
+    }
+
+    const char* UnmapUrid(LV2_URID urid) {
+        std::lock_guard<std::mutex> lk(m_uridMutex);
+        if (urid == 0 || urid > m_idToUri.size()) return nullptr;
+        return m_idToUri[urid - 1].c_str();
+    }
+
+    Lv2MixPlugin(OpenMPT::VSTPluginLib& factory, OpenMPT::CSoundFile& sndFile,
+                 OpenMPT::SNDMIXPLUGIN& mixStruct, void* dlHandle,
+                 const LV2_Descriptor* desc, Lv2PluginDesc meta,
+                 std::string name, std::string vendor)
+        : KobaltrakMixPlugin(factory, sndFile, mixStruct, PluginInfo::LV2,
+                             meta.uri, meta.bundleDir, std::move(name), std::move(vendor), meta.isInstrument)
+        , m_dlHandle(dlHandle)
+        , m_desc(desc)
+        , m_meta(std::move(meta))
+        , m_atomInBuf(8192, 0)
+        , m_atomOutBuf(8192, 0)
+        , m_dummyAudioIn(MIXBUFFERSIZE, 0.0f)
+        , m_dummyAudioOut(MIXBUFFERSIZE, 0.0f) {}
+
+    bool InitLv2(std::string& outError) {
+        std::sort(m_meta.ports.begin(), m_meta.ports.end(),
+                  [](const Lv2PortDesc& a, const Lv2PortDesc& b) { return a.index < b.index; });
+
+        int inAud = 0, outAud = 0;
+        for (size_t i = 0; i < m_meta.ports.size(); ++i) {
+            const auto& p = m_meta.ports[i];
+            if (p.kind == Lv2PortDesc::AudioIn) ++inAud;
+            else if (p.kind == Lv2PortDesc::AudioOut) ++outAud;
+            else if (p.kind == Lv2PortDesc::ControlIn || p.kind == Lv2PortDesc::ControlOut) {
+                m_controlIndices.push_back(i);
+            } else if (p.kind == Lv2PortDesc::AtomIn) m_hasAtomIn = true;
+            else if (p.kind == Lv2PortDesc::AtomOut) m_hasAtomOut = true;
+        }
+        m_numInChn = std::clamp(inAud, 0, 2);
+        m_numOutChn = std::clamp(outAud, 1, 2);
+
+        m_controlStorage.resize(m_controlIndices.size(), 0.0f);
+        m_controlValues = std::make_unique<std::atomic<float>[]>(m_controlIndices.size());
+        for (size_t i = 0; i < m_controlIndices.size(); ++i) {
+            float def = m_meta.ports[m_controlIndices[i]].defaultVal;
+            m_controlStorage[i] = def;
+            m_controlValues[i].store(def, std::memory_order_relaxed);
+        }
+
+        m_uridMapFeatData.handle = this;
+        m_uridMapFeatData.map = [](LV2_URID_Map_Handle h, const char* uri) -> LV2_URID {
+            return static_cast<Lv2MixPlugin*>(h)->MapUrid(uri);
+        };
+        m_uridUnmapFeatData.handle = this;
+        m_uridUnmapFeatData.unmap = [](LV2_URID_Unmap_Handle h, LV2_URID id) -> const char* {
+            return static_cast<Lv2MixPlugin*>(h)->UnmapUrid(id);
+        };
+
+        m_uridAtomSequence = MapUrid(lv2_uri::kAtomSequence);
+        m_uridAtomChunk    = MapUrid(lv2_uri::kAtomChunk);
+        m_uridMidiEvent    = MapUrid(lv2_uri::kMidiEvent);
+        LV2_URID atomInt   = MapUrid(lv2_uri::kAtomInt);
+
+        m_maxBlockLen = MIXBUFFERSIZE;
+        m_minBlockLen = 1;
+        m_options[0] = {LV2_OPTIONS_INSTANCE, 0, MapUrid(lv2_uri::kBufSizeMax), sizeof(int32_t), atomInt, &m_maxBlockLen};
+        m_options[1] = {LV2_OPTIONS_INSTANCE, 0, MapUrid(lv2_uri::kBufSizeNom), sizeof(int32_t), atomInt, &m_maxBlockLen};
+        m_options[2] = {LV2_OPTIONS_INSTANCE, 0, MapUrid(lv2_uri::kBufSizeMin), sizeof(int32_t), atomInt, &m_minBlockLen};
+        m_options[3] = {LV2_OPTIONS_INSTANCE, 0, 0, 0, 0, nullptr};
+
+        m_features[0] = {lv2_uri::kUridMap, &m_uridMapFeatData};
+        m_features[1] = {lv2_uri::kUridUnmap, &m_uridUnmapFeatData};
+        m_features[2] = {lv2_uri::kOptions, m_options};
+        m_features[3] = {lv2_uri::kBufSizeBound, nullptr};
+        m_featurePtrs[0] = &m_features[0];
+        m_featurePtrs[1] = &m_features[1];
+        m_featurePtrs[2] = &m_features[2];
+        m_featurePtrs[3] = &m_features[3];
+        m_featurePtrs[4] = nullptr;
+
+        double sr = static_cast<double>(std::max<uint32_t>(8000, m_SndFile.GetSampleRate()));
+        if (!InstantiateHandle(sr, outError)) return false;
+        Resume();
+        return true;
+    }
+
+    bool InstantiateHandle(double sr, std::string& outError) {
+        m_sampleRate = sr;
+        std::string bpath = m_meta.bundleDir;
+        if (!bpath.empty() && bpath.back() != '/') bpath.push_back('/');
+        m_handle = m_desc->instantiate(m_desc, sr, bpath.c_str(), m_featurePtrs);
+        if (!m_handle) {
+            outError = "LV2 instantiate() returned null for " + m_meta.uri;
+            return false;
+        }
+        int inIdx = 0, outIdx = 0;
+        size_t ctrlCursor = 0;
+        for (const auto& p : m_meta.ports) {
+            if (p.kind == Lv2PortDesc::AudioIn) {
+                float* ptr = (inIdx < 2) ? m_mixBuffer.GetInputBuffer(inIdx) : m_dummyAudioIn.data();
+                m_desc->connect_port(m_handle, p.index, ptr);
+                ++inIdx;
+            } else if (p.kind == Lv2PortDesc::AudioOut) {
+                float* ptr = (outIdx < 2) ? m_mixBuffer.GetOutputBuffer(outIdx) : m_dummyAudioOut.data();
+                m_desc->connect_port(m_handle, p.index, ptr);
+                ++outIdx;
+            } else if (p.kind == Lv2PortDesc::ControlIn || p.kind == Lv2PortDesc::ControlOut) {
+                m_desc->connect_port(m_handle, p.index, &m_controlStorage[ctrlCursor++]);
+            } else if (p.kind == Lv2PortDesc::AtomIn) {
+                m_desc->connect_port(m_handle, p.index, m_atomInBuf.data());
+            } else if (p.kind == Lv2PortDesc::AtomOut) {
+                m_desc->connect_port(m_handle, p.index, m_atomOutBuf.data());
+            }
+        }
+        return true;
+    }
+
+    void* m_dlHandle = nullptr;
+    const LV2_Descriptor* m_desc = nullptr;
+    LV2_Handle m_handle = nullptr;
+    Lv2PluginDesc m_meta;
+    std::vector<size_t> m_controlIndices;
+    std::vector<float> m_controlStorage;
+    std::unique_ptr<std::atomic<float>[]> m_controlValues;
+
+    std::mutex m_uridMutex;
+    std::unordered_map<std::string, LV2_URID> m_uriToId;
+    std::deque<std::string> m_idToUri;
+    LV2_URID m_uridAtomSequence = 0;
+    LV2_URID m_uridAtomChunk = 0;
+    LV2_URID m_uridMidiEvent = 0;
+
+    LV2_URID_Map m_uridMapFeatData{};
+    LV2_URID_Unmap m_uridUnmapFeatData{};
+    int32_t m_maxBlockLen = MIXBUFFERSIZE;
+    int32_t m_minBlockLen = 1;
+    LV2_Options_Option m_options[4]{};
+    LV2_Feature m_features[4]{};
+    const LV2_Feature* m_featurePtrs[5]{};
+
+    bool m_hasAtomIn = false;
+    bool m_hasAtomOut = false;
+    alignas(8) std::vector<uint8_t> m_atomInBuf;
+    alignas(8) std::vector<uint8_t> m_atomOutBuf;
+    std::vector<float> m_dummyAudioIn;
+    std::vector<float> m_dummyAudioOut;
+
+    bool m_activated = false;
+    double m_sampleRate = 48000.0;
+};
+
+// ---------------------------------------------------------------------------
+// 8. Native VST3 Plugin Host Implementation (Clean-Room COM ABI)
+// ---------------------------------------------------------------------------
+
+class Vst3MemoryStream final : public vst3::IBStream {
+public:
+    std::vector<uint8_t> data;
+    size_t pos = 0;
+
+    vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        if (vst3::EqualIID(iid, vst3::kFUnknownIID.bytes) || vst3::EqualIID(iid, vst3::kIBStreamIID.bytes)) {
+            *obj = static_cast<vst3::IBStream*>(this);
+            addRef();
+            return vst3::kResultOk;
+        }
+        *obj = nullptr;
+        return vst3::kNoInterface;
+    }
+    uint32_t addRef() override { return 1; }
+    uint32_t release() override { return 1; }
+
+    vst3::TResult read(void* buffer, int32_t numBytes, int32_t* numBytesRead) override {
+        if (numBytes < 0 || !buffer) return vst3::kInvalidArgument;
+        size_t avail = (pos < data.size()) ? std::min<size_t>(static_cast<size_t>(numBytes), data.size() - pos) : 0;
+        if (avail > 0) std::memcpy(buffer, data.data() + pos, avail);
+        pos += avail;
+        if (numBytesRead) *numBytesRead = static_cast<int32_t>(avail);
+        return vst3::kResultOk;
+    }
+
+    vst3::TResult write(void* buffer, int32_t numBytes, int32_t* numBytesWritten) override {
+        if (numBytes < 0 || !buffer) return vst3::kInvalidArgument;
+        size_t need = pos + static_cast<size_t>(numBytes);
+        if (need > data.size()) data.resize(need);
+        if (numBytes > 0) std::memcpy(data.data() + pos, buffer, static_cast<size_t>(numBytes));
+        pos += static_cast<size_t>(numBytes);
+        if (numBytesWritten) *numBytesWritten = numBytes;
+        return vst3::kResultOk;
+    }
+
+    vst3::TResult seek(int64_t offset, int32_t mode, int64_t* result) override {
+        int64_t np = 0;
+        if (mode == kIBSeekSet) np = offset;
+        else if (mode == kIBSeekCur) np = static_cast<int64_t>(pos) + offset;
+        else if (mode == kIBSeekEnd) np = static_cast<int64_t>(data.size()) + offset;
+        if (np < 0) np = 0;
+        pos = static_cast<size_t>(np);
+        if (result) *result = static_cast<int64_t>(pos);
+        return vst3::kResultOk;
+    }
+
+    vst3::TResult tell(int64_t* outPos) override {
+        if (outPos) *outPos = static_cast<int64_t>(pos);
+        return vst3::kResultOk;
+    }
+};
+
+class Vst3ParamValueQueue final : public vst3::IParamValueQueue {
+public:
+    static constexpr int32_t kMaxPoints = 16;
+    vst3::ParamID id = 0;
+    struct Pt { int32_t offset = 0; vst3::ParamValue val = 0.0; };
+    std::array<Pt, kMaxPoints> pts{};
+    int32_t count = 0;
+
+    void Reset(vst3::ParamID newId) { id = newId; count = 0; }
+
+    vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        if (vst3::EqualIID(iid, vst3::kFUnknownIID.bytes) || vst3::EqualIID(iid, vst3::kIParamValueQueueIID.bytes)) {
+            *obj = this; return vst3::kResultOk;
+        }
+        *obj = nullptr; return vst3::kNoInterface;
+    }
+    uint32_t addRef() override { return 1; }
+    uint32_t release() override { return 1; }
+    vst3::ParamID getParameterId() override { return id; }
+    int32_t getPointCount() override { return count; }
+    vst3::TResult getPoint(int32_t index, int32_t& sampleOffset, vst3::ParamValue& value) override {
+        if (index < 0 || index >= count) return vst3::kInvalidArgument;
+        sampleOffset = pts[static_cast<size_t>(index)].offset;
+        value = pts[static_cast<size_t>(index)].val;
+        return vst3::kResultOk;
+    }
+    vst3::TResult addPoint(int32_t sampleOffset, vst3::ParamValue value, int32_t& index) override {
+        if (count >= kMaxPoints) {
+            index = kMaxPoints - 1;
+            pts[static_cast<size_t>(index)] = {sampleOffset, value};
+            return vst3::kResultOk;
+        }
+        index = count++;
+        pts[static_cast<size_t>(index)] = {sampleOffset, value};
+        return vst3::kResultOk;
+    }
+};
+
+class Vst3ParamChanges final : public vst3::IParameterChanges {
+public:
+    static constexpr int32_t kMaxQueues = 256;
+    std::array<Vst3ParamValueQueue, kMaxQueues> queues{};
+    int32_t count = 0;
+
+    void Clear() { count = 0; }
+
+    vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        if (vst3::EqualIID(iid, vst3::kFUnknownIID.bytes) || vst3::EqualIID(iid, vst3::kIParameterChangesIID.bytes)) {
+            *obj = this; return vst3::kResultOk;
+        }
+        *obj = nullptr; return vst3::kNoInterface;
+    }
+    uint32_t addRef() override { return 1; }
+    uint32_t release() override { return 1; }
+    int32_t getParameterCount() override { return count; }
+    vst3::IParamValueQueue* getParameterData(int32_t index) override {
+        if (index < 0 || index >= count) return nullptr;
+        return &queues[static_cast<size_t>(index)];
+    }
+    vst3::IParamValueQueue* addParameterData(const vst3::ParamID& id, int32_t& index) override {
+        for (int32_t i = 0; i < count; ++i) {
+            if (queues[static_cast<size_t>(i)].id == id) {
+                index = i;
+                return &queues[static_cast<size_t>(i)];
+            }
+        }
+        if (count >= kMaxQueues) return nullptr;
+        index = count++;
+        queues[static_cast<size_t>(index)].Reset(id);
+        return &queues[static_cast<size_t>(index)];
+    }
+};
+
+class Vst3EventList final : public vst3::IEventList {
+public:
+    static constexpr int32_t kMaxEvents = 512;
+    std::array<vst3::Event, kMaxEvents> events{};
+    int32_t count = 0;
+
+    void Clear() { count = 0; }
+
+    vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        if (vst3::EqualIID(iid, vst3::kFUnknownIID.bytes) || vst3::EqualIID(iid, vst3::kIEventListIID.bytes)) {
+            *obj = this; return vst3::kResultOk;
+        }
+        *obj = nullptr; return vst3::kNoInterface;
+    }
+    uint32_t addRef() override { return 1; }
+    uint32_t release() override { return 1; }
+    int32_t getEventCount() override { return count; }
+    vst3::TResult getEvent(int32_t index, vst3::Event& e) override {
+        if (index < 0 || index >= count) return vst3::kInvalidArgument;
+        e = events[static_cast<size_t>(index)];
+        return vst3::kResultOk;
+    }
+    vst3::TResult addEvent(vst3::Event& e) override {
+        if (count >= kMaxEvents) return vst3::kInternalError;
+        events[static_cast<size_t>(count++)] = e;
+        return vst3::kResultOk;
+    }
+};
+
+class Vst3HostApp final : public vst3::IHostApplication {
+public:
+    vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        if (vst3::EqualIID(iid, vst3::kFUnknownIID.bytes) || vst3::EqualIID(iid, vst3::kIHostApplicationIID.bytes)) {
+            *obj = static_cast<vst3::IHostApplication*>(this); return vst3::kResultOk;
+        }
+        *obj = nullptr; return vst3::kNoInterface;
+    }
+    uint32_t addRef() override { return 1; }
+    uint32_t release() override { return 1; }
+    vst3::TResult getName(vst3::String128 name) override {
+        Utf8ToUtf16("Kobaltrak", name, 128);
+        return vst3::kResultOk;
+    }
+    vst3::TResult createInstance(vst3::TUID, vst3::TUID, void** obj) override {
+        if (obj) *obj = nullptr;
+        return vst3::kNotImplemented;
+    }
+};
+
+struct SharedVst3Module {
+    std::string key;
+    void* dlHandle = nullptr;
+    vst3::ModuleExitFn modExit = nullptr;
+    vst3::IPluginFactory* factory = nullptr;
+    int refCount = 0;
+};
+
+std::mutex& Vst3ModuleMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, std::unique_ptr<SharedVst3Module>>& Vst3ModuleMap() {
+    static std::unordered_map<std::string, std::unique_ptr<SharedVst3Module>> map;
+    return map;
+}
+
+SharedVst3Module* AcquireVst3Module(const std::string& path, std::string& outError) {
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(path, ec);
+    std::string key = (!ec && !canon.empty()) ? canon.string() : path;
+
+    std::lock_guard<std::mutex> lk(Vst3ModuleMutex());
+    auto& map = Vst3ModuleMap();
+    auto it = map.find(key);
+    if (it != map.end()) {
+        ++it->second->refCount;
+        return it->second.get();
+    }
+
+    void* handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) {
+        outError = std::string("dlopen failed for VST3: ") + (dlerror() ? dlerror() : path);
+        return nullptr;
+    }
+    auto modEntry = reinterpret_cast<vst3::ModuleEntryFn>(dlsym(handle, "ModuleEntry"));
+    auto modExit  = reinterpret_cast<vst3::ModuleExitFn>(dlsym(handle, "ModuleExit"));
+    auto getFac   = reinterpret_cast<vst3::GetPluginFactoryFn>(dlsym(handle, "GetPluginFactory"));
+    if (!getFac) {
+        dlclose(handle);
+        outError = "Missing GetPluginFactory symbol in " + path;
+        return nullptr;
+    }
+    if (modEntry && !modEntry(handle)) {
+        dlclose(handle);
+        outError = "VST3 ModuleEntry() returned false for " + path;
+        return nullptr;
+    }
+    vst3::IPluginFactory* factory = getFac();
+    if (!factory) {
+        if (modExit) modExit();
+        dlclose(handle);
+        outError = "GetPluginFactory() returned null for " + path;
+        return nullptr;
+    }
+
+    auto mod = std::make_unique<SharedVst3Module>();
+    mod->key = key;
+    mod->dlHandle = handle;
+    mod->modExit = modExit;
+    mod->factory = factory;
+    mod->refCount = 1;
+    SharedVst3Module* raw = mod.get();
+    map.emplace(key, std::move(mod));
+    return raw;
+}
+
+void ReleaseVst3Module(SharedVst3Module* mod) {
+    if (!mod) return;
+    std::lock_guard<std::mutex> lk(Vst3ModuleMutex());
+    auto& map = Vst3ModuleMap();
+    auto it = map.find(mod->key);
+    if (it == map.end()) return;
+    if (--it->second->refCount <= 0) {
+        if (it->second->factory) it->second->factory->release();
+        if (it->second->modExit) it->second->modExit();
+        if (it->second->dlHandle) dlclose(it->second->dlHandle);
+        map.erase(it);
+    }
+}
+
+class Vst3MixPlugin final : public KobaltrakMixPlugin,
+                            public vst3::IComponentHandler,
+                            public vst3::IPlugFrame,
+                            public vst3::IRunLoop {
+public:
+    static Vst3MixPlugin* Create(const PluginInfo& info, OpenMPT::SNDMIXPLUGIN& mixPlugin,
+                                 OpenMPT::CSoundFile& sndFile, std::string& outError) {
+        SharedVst3Module* mod = AcquireVst3Module(info.path, outError);
+        if (!mod) return nullptr;
+        vst3::IPluginFactory* factory = mod->factory;
+
+        vst3::IPluginFactory2* factory2 = nullptr;
+        factory->queryInterface(vst3::kIPluginFactory2IID.bytes, reinterpret_cast<void**>(&factory2));
+
+        vst3::PFactoryInfo finfo{};
+        factory->getFactoryInfo(&finfo);
+
+        char wantCid[16] = {};
+        bool hasWantCid = HexToBytes16(info.id, wantCid);
+
+        char chosenCid[16] = {};
+        bool foundCid = false;
+        std::string pname = info.name;
+        std::string pvendor = finfo.vendor[0] ? std::string(finfo.vendor) : info.vendor;
+        bool isInst = info.isInstrument;
+
+        int32_t nClasses = factory->countClasses();
+        for (int32_t i = 0; i < nClasses; ++i) {
+            if (factory2) {
+                vst3::PClassInfo2 ci2{};
+                if (factory2->getClassInfo2(i, &ci2) != vst3::kResultOk) continue;
+                if (std::strcmp(ci2.category, vst3::kAudioMediaClass) != 0) continue;
+                if (!hasWantCid || std::memcmp(ci2.cid, wantCid, 16) == 0) {
+                    std::memcpy(chosenCid, ci2.cid, 16);
+                    foundCid = true;
+                    if (ci2.name[0]) pname = ci2.name;
+                    if (ci2.vendor[0]) pvendor = ci2.vendor;
+                    std::string sub = ci2.subCategories;
+                    if (sub.find("Instrument") != std::string::npos || sub.find("Synth") != std::string::npos) {
+                        isInst = true;
+                    }
+                    break;
+                }
+            } else {
+                vst3::PClassInfo ci{};
+                if (factory->getClassInfo(i, &ci) != vst3::kResultOk) continue;
+                if (std::strcmp(ci.category, vst3::kAudioMediaClass) != 0) continue;
+                if (!hasWantCid || std::memcmp(ci.cid, wantCid, 16) == 0) {
+                    std::memcpy(chosenCid, ci.cid, 16);
+                    foundCid = true;
+                    if (ci.name[0]) pname = ci.name;
+                    break;
+                }
+            }
+        }
+
+        if (factory2) factory2->release();
+        if (!foundCid) {
+            ReleaseVst3Module(mod);
+            outError = "No Audio Module Class found in VST3: " + info.path;
+            return nullptr;
+        }
+
+        std::string cidHex = BytesToHex(chosenCid);
+        auto* inst = new Vst3MixPlugin(
+            GetFormatFactory(PluginInfo::VST3), sndFile, mixPlugin,
+            mod, chosenCid, cidHex, info.path, pname, pvendor, isInst
+        );
+        if (!inst->InitVst3(outError)) {
+            delete inst;
+            return nullptr;
+        }
+        return inst;
+    }
+
+    ~Vst3MixPlugin() override {
+        CloseNativeGui();
+        ClearRunLoopHandlers();
+        Suspend();
+        if (m_compConn && m_ctrlConn) {
+            m_compConn->disconnect(m_ctrlConn);
+            m_ctrlConn->disconnect(m_compConn);
+        }
+        if (m_compConn) { m_compConn->release(); m_compConn = nullptr; }
+        if (m_ctrlConn) { m_ctrlConn->release(); m_ctrlConn = nullptr; }
+        if (m_controller && !m_singleComponent) {
+            m_controller->terminate();
+            m_controller->release();
+            m_controller = nullptr;
+        } else if (m_controller) {
+            m_controller->release();
+            m_controller = nullptr;
+        }
+        if (m_processor) { m_processor->release(); m_processor = nullptr; }
+        if (m_component) {
+            m_component->terminate();
+            m_component->release();
+            m_component = nullptr;
+        }
+        ReleaseVst3Module(m_module);
+        m_module = nullptr;
+    }
+
+    // IComponentHandler / IPlugFrame / IRunLoop FUnknown
+    vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        if (vst3::EqualIID(iid, vst3::kFUnknownIID.bytes) || vst3::EqualIID(iid, vst3::kIComponentHandlerIID.bytes)) {
+            *obj = static_cast<vst3::IComponentHandler*>(this); return vst3::kResultOk;
+        }
+        if (vst3::EqualIID(iid, vst3::kIPlugFrameIID.bytes)) {
+            *obj = static_cast<vst3::IPlugFrame*>(this); return vst3::kResultOk;
+        }
+        if (vst3::EqualIID(iid, vst3::kIRunLoopIID.bytes)) {
+            *obj = static_cast<vst3::IRunLoop*>(this); return vst3::kResultOk;
+        }
+        *obj = nullptr; return vst3::kNoInterface;
+    }
+    uint32_t addRef() override { return 1; }
+    uint32_t release() override { return 1; }
+
+    vst3::TResult beginEdit(vst3::ParamID) override { return vst3::kResultOk; }
+    vst3::TResult performEdit(vst3::ParamID id, vst3::ParamValue valueNormalized) override {
+        m_paramQueue.Push({id, 0, valueNormalized});
+        return vst3::kResultOk;
+    }
+    vst3::TResult endEdit(vst3::ParamID) override { return vst3::kResultOk; }
+    vst3::TResult restartComponent(int32_t) override { return vst3::kResultOk; }
+
+    vst3::TResult resizeView(vst3::IPlugView* view, vst3::ViewRect* newSize) override {
+        if (view && newSize) {
+            uint32_t w = static_cast<uint32_t>(std::max(100, newSize->right - newSize->left));
+            uint32_t h = static_cast<uint32_t>(std::max(100, newSize->bottom - newSize->top));
+            m_x11Win.Resize(w, h);
+            view->onSize(newSize);
+        }
+        return vst3::kResultOk;
+    }
+
+    // Steinberg::Linux::IRunLoop implementation (main-thread FD polling + steady_clock timers)
+    vst3::TResult registerEventHandler(vst3::IEventHandler* handler, vst3::FileDescriptor fd) override {
+        if (!handler || fd < 0) return vst3::kInvalidArgument;
+        std::lock_guard<std::mutex> lk(m_runLoopMutex);
+        for (auto& e : m_fdHandlers) {
+            if (e.handler == handler && e.fd == fd) return vst3::kResultOk;
+        }
+        handler->addRef();
+        m_fdHandlers.push_back({handler, fd});
+        return vst3::kResultOk;
+    }
+
+    vst3::TResult unregisterEventHandler(vst3::IEventHandler* handler) override {
+        if (!handler) return vst3::kInvalidArgument;
+        std::vector<vst3::IEventHandler*> toRelease;
+        {
+            std::lock_guard<std::mutex> lk(m_runLoopMutex);
+            auto it = m_fdHandlers.begin();
+            while (it != m_fdHandlers.end()) {
+                if (it->handler == handler) {
+                    toRelease.push_back(it->handler);
+                    it = m_fdHandlers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto* h : toRelease) h->release();
+        return vst3::kResultOk;
+    }
+
+    vst3::TResult registerTimer(vst3::ITimerHandler* handler, vst3::TimerInterval milliseconds) override {
+        if (!handler) return vst3::kInvalidArgument;
+        uint64_t intervalMs = std::max<uint64_t>(1, milliseconds);
+        auto nextFire = std::chrono::steady_clock::now() + std::chrono::milliseconds(intervalMs);
+        std::lock_guard<std::mutex> lk(m_runLoopMutex);
+        for (auto& t : m_timerHandlers) {
+            if (t.handler == handler) {
+                t.intervalMs = intervalMs;
+                t.nextFire = nextFire;
+                return vst3::kResultOk;
+            }
+        }
+        handler->addRef();
+        m_timerHandlers.push_back({handler, intervalMs, nextFire});
+        return vst3::kResultOk;
+    }
+
+    vst3::TResult unregisterTimer(vst3::ITimerHandler* handler) override {
+        if (!handler) return vst3::kInvalidArgument;
+        std::vector<vst3::ITimerHandler*> toRelease;
+        {
+            std::lock_guard<std::mutex> lk(m_runLoopMutex);
+            auto it = m_timerHandlers.begin();
+            while (it != m_timerHandlers.end()) {
+                if (it->handler == handler) {
+                    toRelease.push_back(it->handler);
+                    it = m_timerHandlers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto* h : toRelease) h->release();
+        return vst3::kResultOk;
+    }
+
+    uint32 GetLatency() const override {
+        return m_processor ? m_processor->getLatencySamples() : 0;
+    }
+
+    OpenMPT::PlugParamIndex GetNumParameters() const override {
+        return static_cast<OpenMPT::PlugParamIndex>(m_params.size());
+    }
+
+    OpenMPT::PlugParamValue GetParameter(OpenMPT::PlugParamIndex nIndex) override {
+        if (nIndex >= m_params.size() || !m_controller) return 0.0f;
+        return static_cast<float>(std::clamp(m_controller->getParamNormalized(m_params[nIndex].id), 0.0, 1.0));
+    }
+
+    void SetParameter(OpenMPT::PlugParamIndex paramIndex, OpenMPT::PlugParamValue paramValue,
+                      OpenMPT::PlayState* = nullptr, OpenMPT::CHANNELINDEX = OpenMPT::CHANNELINDEX_INVALID) override {
+        SetNormalizedParameter(paramIndex, paramValue);
+    }
+
+    std::vector<PluginParamSnapshot> QueryParameters() override {
+        std::vector<PluginParamSnapshot> out;
+        if (!m_controller) return out;
+        out.reserve(m_params.size());
+        for (uint32_t i = 0; i < m_params.size(); ++i) {
+            const auto& pi = m_params[i];
+            double cur = std::clamp(m_controller->getParamNormalized(pi.id), 0.0, 1.0);
+            PluginParamSnapshot ps;
+            ps.index = i;
+            ps.id = pi.id;
+            ps.name = Utf16ToUtf8(pi.title);
+            ps.unit = Utf16ToUtf8(pi.units);
+            ps.normalizedValue = static_cast<float>(cur);
+            ps.defaultNormalized = static_cast<float>(std::clamp(pi.defaultNormalizedValue, 0.0, 1.0));
+            ps.minPlain = 0.0;
+            ps.maxPlain = 1.0;
+            ps.stepCount = pi.stepCount;
+            ps.isToggle = (pi.stepCount == 1);
+            ps.isStepped = (pi.stepCount > 0);
+            ps.isReadOnly = (pi.flags & vst3::ParameterInfo::kIsReadOnly) != 0;
+
+            vst3::String128 strBuf{};
+            if (m_controller->getParamStringByValue(pi.id, cur, strBuf) == vst3::kResultOk) {
+                ps.displayValue = Utf16ToUtf8(strBuf);
+            }
+            if (ps.displayValue.empty()) {
+                double plain = m_controller->normalizedParamToPlain(pi.id, cur);
+                ps.displayValue = FormatFloatClean(plain, ps.unit);
+            }
+            out.push_back(std::move(ps));
+        }
+        return out;
+    }
+
+    bool SetNormalizedParameter(uint32_t paramIndex, float normVal) override {
+        if (paramIndex >= m_params.size()) return false;
+        double v = std::clamp<double>(normVal, 0.0, 1.0);
+        vst3::ParamID id = m_params[paramIndex].id;
+        if (m_controller) m_controller->setParamNormalized(id, v);
+        m_paramQueue.Push({id, paramIndex, v});
+        return true;
+    }
+
+    bool ResetParameterToDefault(uint32_t paramIndex) override {
+        if (paramIndex >= m_params.size()) return false;
+        return SetNormalizedParameter(paramIndex, static_cast<float>(m_params[paramIndex].defaultNormalizedValue));
+    }
+
+    void Resume() override {
+        if (!m_component || !m_processor) return;
+        double sr = static_cast<double>(std::max<uint32_t>(8000, m_SndFile.GetSampleRate()));
+        if (m_activated && std::fabs(sr - m_sampleRate) > 1.0) {
+            Suspend();
+        }
+        if (!m_activated) {
+            m_sampleRate = sr;
+            vst3::ProcessSetup setup{};
+            setup.processMode = vst3::kRealtime;
+            setup.symbolicSampleSize = vst3::kSample32;
+            setup.maxSamplesPerBlock = MIXBUFFERSIZE;
+            setup.sampleRate = sr;
+            m_processor->setupProcessing(setup);
+            m_component->setActive(1);
+            m_processor->setProcessing(1);
+            m_activated = true;
+        }
+        m_isResumed = m_activated;
+    }
+
+    void Suspend() override {
+        if (!m_component || !m_processor) return;
+        if (m_activated) {
+            m_processor->setProcessing(0);
+            m_component->setActive(0);
+            m_activated = false;
+        }
+        m_isResumed = false;
+    }
+
+    void PositionChanged() override {}
+
+    void Process(float* pOutL, float* pOutR, uint32 numFrames) override {
+        if (!m_processor || !m_mixBuffer.Ok() || numFrames == 0) return;
+        if (!m_activated) Resume();
+
+        m_inParamChanges.Clear();
+        m_outParamChanges.Clear();
+        m_inEvents.Clear();
+        m_outEvents.Clear();
+
+        QueuedParamMsg pm;
+        while (m_paramQueue.Pop(pm)) {
+            int32_t qIdx = 0;
+            auto* q = m_inParamChanges.addParameterData(pm.paramId, qIdx);
+            if (q) {
+                int32_t pIdx = 0;
+                q->addPoint(0, pm.plainOrNorm, pIdx);
+            }
+        }
+
+        RawMidiMsg mm;
+        while (m_midiQueue.Pop(mm)) {
+            uint8_t st = mm.data[0] & 0xF0;
+            int16_t ch = mm.data[0] & 0x0F;
+            if (st == 0x90 && mm.data[2] > 0) {
+                vst3::Event ev{};
+                ev.type = vst3::Event::kNoteOnEvent;
+                ev.noteOn.channel = ch;
+                ev.noteOn.pitch = mm.data[1];
+                ev.noteOn.velocity = float(mm.data[2]) / 127.0f;
+                ev.noteOn.noteId = -1;
+                m_inEvents.addEvent(ev);
+            } else if (st == 0x80 || (st == 0x90 && mm.data[2] == 0)) {
+                vst3::Event ev{};
+                ev.type = vst3::Event::kNoteOffEvent;
+                ev.noteOff.channel = ch;
+                ev.noteOff.pitch = mm.data[1];
+                ev.noteOff.velocity = float(mm.data[2]) / 127.0f;
+                ev.noteOff.noteId = -1;
+                m_inEvents.addEvent(ev);
+            }
+        }
+
+        float* inPtrs[2] = { m_mixBuffer.GetInputBuffer(0), m_mixBuffer.GetInputBuffer(1) };
+        float* outPtrs[2] = { m_mixBuffer.GetOutputBuffer(0), m_mixBuffer.GetOutputBuffer(1) };
+        std::memset(outPtrs[0], 0, numFrames * sizeof(float));
+        std::memset(outPtrs[1], 0, numFrames * sizeof(float));
+
+        vst3::AudioBusBuffers inBus{};
+        inBus.numChannels = std::max(0, m_numInChn);
+        inBus.channelBuffers32 = inPtrs;
+
+        vst3::AudioBusBuffers outBus{};
+        outBus.numChannels = std::max(1, m_numOutChn);
+        outBus.channelBuffers32 = outPtrs;
+
+        vst3::ProcessContext ctx{};
+        ctx.state = vst3::ProcessContext::kTempoValid | vst3::ProcessContext::kTimeSigValid |
+                    (m_isSongPlaying ? vst3::ProcessContext::kPlaying : 0);
+        ctx.sampleRate = m_sampleRate;
+        ctx.projectTimeSamples = m_samplePos;
+        ctx.tempo = m_SndFile.GetCurrentBPM();
+        ctx.timeSigNumerator = 4;
+        ctx.timeSigDenominator = 4;
+
+        vst3::ProcessData pd{};
+        pd.processMode = vst3::kRealtime;
+        pd.symbolicSampleSize = vst3::kSample32;
+        pd.numSamples = static_cast<int32_t>(numFrames);
+        pd.numInputs = (m_numInChn > 0) ? 1 : 0;
+        pd.numOutputs = 1;
+        pd.inputs = (m_numInChn > 0) ? &inBus : nullptr;
+        pd.outputs = &outBus;
+        pd.inputParameterChanges = &m_inParamChanges;
+        pd.outputParameterChanges = &m_outParamChanges;
+        pd.inputEvents = &m_inEvents;
+        pd.outputEvents = &m_outEvents;
+        pd.processContext = &ctx;
+
+        m_processor->process(pd);
+        m_samplePos += numFrames;
+
+        if (m_numOutChn == 1) {
+            std::memcpy(outPtrs[1], outPtrs[0], numFrames * sizeof(float));
+        }
+        ProcessMixOps(pOutL, pOutR, outPtrs[0], outPtrs[1], numFrames);
+    }
+
+    bool HasNativeGui() const override { return m_hasGui; }
+    bool IsNativeGuiOpen() const override { return m_plugView != nullptr && m_x11Win.IsOpen(); }
+
+    bool OpenNativeGui(const std::string& title) override {
+        if (!m_controller || !m_hasGui) return false;
+        if (IsNativeGuiOpen()) return true;
+        vst3::IPlugView* view = m_controller->createView("editor");
+        if (!view) return false;
+        if (view->isPlatformTypeSupported(vst3::kPlatformTypeX11EmbedWindowID) != vst3::kResultOk) {
+            view->release();
+            return false;
+        }
+        vst3::ViewRect rc{0, 0, 640, 420};
+        view->getSize(&rc);
+        uint32_t w = static_cast<uint32_t>(std::max(200, rc.right - rc.left));
+        uint32_t h = static_cast<uint32_t>(std::max(120, rc.bottom - rc.top));
+        if (!m_x11Win.Create(title, w, h)) {
+            view->release();
+            return false;
+        }
+        view->setFrame(this);
+        if (view->attached(reinterpret_cast<void*>(static_cast<uintptr_t>(m_x11Win.WindowId())),
+                           vst3::kPlatformTypeX11EmbedWindowID) != vst3::kResultOk) {
+            view->setFrame(nullptr);
+            ClearRunLoopHandlers();
+            m_x11Win.Destroy();
+            view->release();
+            return false;
+        }
+        m_plugView = view;
+        return true;
+    }
+
+    void CloseNativeGui() override {
+        if (m_plugView) {
+            m_plugView->removed();
+            m_plugView->setFrame(nullptr);
+            m_plugView->release();
+            m_plugView = nullptr;
+        }
+        ClearRunLoopHandlers();
+        m_x11Win.Destroy();
+    }
+
+    void PumpNativeGui() override {
+        PumpRunLoop();
+        if (IsNativeGuiOpen() && m_x11Win.PumpEvents()) {
+            CloseNativeGui();
+        }
+    }
+
+protected:
+    std::vector<uint8_t> SaveNativeStateBytes() override {
+        // Flush pending parameter edits to the VST3 processor when stopped so getState() is up to date
+        if (!m_isSongPlaying && m_processor && m_activated) {
+            m_inParamChanges.Clear();
+            m_outParamChanges.Clear();
+            m_inEvents.Clear();
+            m_outEvents.Clear();
+            QueuedParamMsg pm;
+            while (m_paramQueue.Pop(pm)) {
+                int32_t qIdx = 0;
+                if (auto* q = m_inParamChanges.addParameterData(pm.paramId, qIdx)) {
+                    int32_t pIdx = 0;
+                    q->addPoint(0, pm.plainOrNorm, pIdx);
+                }
+            }
+            if (m_inParamChanges.getParameterCount() > 0) {
+                vst3::ProcessData pd{};
+                pd.processMode = vst3::kRealtime;
+                pd.symbolicSampleSize = vst3::kSample32;
+                pd.numSamples = 0;
+                pd.inputParameterChanges = &m_inParamChanges;
+                pd.outputParameterChanges = &m_outParamChanges;
+                pd.inputEvents = &m_inEvents;
+                pd.outputEvents = &m_outEvents;
+                m_processor->process(pd);
+            }
+        }
+        Vst3MemoryStream compSt, ctrlSt;
+        if (m_component) m_component->getState(&compSt);
+        if (m_controller) m_controller->getState(&ctrlSt);
+        std::vector<uint8_t> out;
+        auto pushU32 = [&](uint32_t v) {
+            for (int b = 0; b < 4; ++b) out.push_back(static_cast<uint8_t>((v >> (b * 8)) & 0xFF));
+        };
+        pushU32(static_cast<uint32_t>(compSt.data.size()));
+        out.insert(out.end(), compSt.data.begin(), compSt.data.end());
+        pushU32(static_cast<uint32_t>(ctrlSt.data.size()));
+        out.insert(out.end(), ctrlSt.data.begin(), ctrlSt.data.end());
+        return out;
+    }
+
+    bool LoadNativeStateBytes(const std::vector<uint8_t>& bytes) override {
+        if (bytes.size() < 8) return false;
+        auto readU32 = [&](size_t off) -> uint32_t {
+            return uint32_t(bytes[off]) | (uint32_t(bytes[off + 1]) << 8) |
+                   (uint32_t(bytes[off + 2]) << 16) | (uint32_t(bytes[off + 3]) << 24);
+        };
+        size_t pos = 0;
+        uint32_t compLen = readU32(pos); pos += 4;
+        if (pos + compLen + 4 > bytes.size()) return false;
+        Vst3MemoryStream compSt;
+        compSt.data.assign(bytes.begin() + pos, bytes.begin() + pos + compLen);
+        pos += compLen;
+        uint32_t ctrlLen = readU32(pos); pos += 4;
+        if (pos + ctrlLen > bytes.size()) return false;
+        Vst3MemoryStream ctrlSt;
+        ctrlSt.data.assign(bytes.begin() + pos, bytes.begin() + pos + ctrlLen);
+
+        if (m_component && !compSt.data.empty()) {
+            compSt.pos = 0;
+            m_component->setState(&compSt);
+        }
+        if (m_controller) {
+            if (!compSt.data.empty()) {
+                compSt.pos = 0;
+                m_controller->setComponentState(&compSt);
+            }
+            if (!ctrlSt.data.empty()) {
+                ctrlSt.pos = 0;
+                m_controller->setState(&ctrlSt);
+            }
+        }
+        return true;
+    }
+
+private:
+    Vst3MixPlugin(OpenMPT::VSTPluginLib& factory, OpenMPT::CSoundFile& sndFile,
+                  OpenMPT::SNDMIXPLUGIN& mixStruct, SharedVst3Module* mod,
+                  const char cid[16], std::string cidHex, std::string path,
+                  std::string name, std::string vendor, bool isInst)
+        : KobaltrakMixPlugin(factory, sndFile, mixStruct, PluginInfo::VST3,
+                             std::move(cidHex), std::move(path), std::move(name), std::move(vendor), isInst)
+        , m_module(mod) {
+        std::memcpy(m_cid, cid, 16);
+    }
+
+    bool InitVst3(std::string& outError) {
+        vst3::IPluginFactory* factory = m_module ? m_module->factory : nullptr;
+        if (!factory || factory->createInstance(m_cid, vst3::kIComponentIID.bytes,
+                                      reinterpret_cast<void**>(&m_component)) != vst3::kResultOk || !m_component) {
+            outError = "VST3 createInstance(IComponent) failed";
+            return false;
+        }
+        if (m_component->initialize(&m_hostApp) != vst3::kResultOk) {
+            outError = "VST3 IComponent::initialize failed";
+            return false;
+        }
+        if (m_component->queryInterface(vst3::kIAudioProcessorIID.bytes,
+                                        reinterpret_cast<void**>(&m_processor)) != vst3::kResultOk || !m_processor) {
+            outError = "VST3 component does not implement IAudioProcessor";
+            return false;
+        }
+
+        // Obtain IEditController (either single-component or separate class)
+        if (m_component->queryInterface(vst3::kIEditControllerIID.bytes,
+                                        reinterpret_cast<void**>(&m_controller)) == vst3::kResultOk && m_controller) {
+            m_singleComponent = true;
+        } else {
+            vst3::TUID ctrlCid{};
+            if (m_component->getControllerClassId(ctrlCid) == vst3::kResultOk) {
+                if (factory->createInstance(ctrlCid, vst3::kIEditControllerIID.bytes,
+                                              reinterpret_cast<void**>(&m_controller)) == vst3::kResultOk && m_controller) {
+                    m_controller->initialize(&m_hostApp);
+                }
+            }
+        }
+
+        if (m_controller) {
+            m_controller->setComponentHandler(this);
+            if (!m_singleComponent) {
+                m_component->queryInterface(vst3::kIConnectionPointIID.bytes, reinterpret_cast<void**>(&m_compConn));
+                m_controller->queryInterface(vst3::kIConnectionPointIID.bytes, reinterpret_cast<void**>(&m_ctrlConn));
+                if (m_compConn && m_ctrlConn) {
+                    m_compConn->connect(m_ctrlConn);
+                    m_ctrlConn->connect(m_compConn);
+                }
+                Vst3MemoryStream syncSt;
+                if (m_component->getState(&syncSt) == vst3::kResultOk && !syncSt.data.empty()) {
+                    syncSt.pos = 0;
+                    m_controller->setComponentState(&syncSt);
+                }
+            }
+
+            // Probe parameter catalog
+            int32_t pCnt = m_controller->getParameterCount();
+            m_params.reserve(std::max(0, pCnt));
+            for (int32_t i = 0; i < pCnt; ++i) {
+                vst3::ParameterInfo pi{};
+                if (m_controller->getParameterInfo(i, pi) == vst3::kResultOk) {
+                    if (pi.flags & vst3::ParameterInfo::kIsHidden) continue;
+                    m_params.push_back(pi);
+                }
+            }
+
+            // Probe native X11 view availability (without opening a window yet)
+            if (vst3::IPlugView* testV = m_controller->createView("editor")) {
+                m_hasGui = (testV->isPlatformTypeSupported(vst3::kPlatformTypeX11EmbedWindowID) == vst3::kResultOk);
+                testV->release();
+            }
+        }
+
+        // Configure audio & event buses
+        int32_t inAudioBuses = m_component->getBusCount(vst3::kAudio, vst3::kInput);
+        int32_t outAudioBuses = m_component->getBusCount(vst3::kAudio, vst3::kOutput);
+        int32_t inEventBuses = m_component->getBusCount(vst3::kEvent, vst3::kInput);
+
+        m_numInChn = 0;
+        if (inAudioBuses > 0) {
+            vst3::BusInfo bi{};
+            if (m_component->getBusInfo(vst3::kAudio, vst3::kInput, 0, bi) == vst3::kResultOk) {
+                m_numInChn = std::clamp(bi.channelCount, 1, 2);
+            } else {
+                m_numInChn = 2;
+            }
+            m_component->activateBus(vst3::kAudio, vst3::kInput, 0, 1);
+        }
+        m_numOutChn = 2;
+        if (outAudioBuses > 0) {
+            vst3::BusInfo bi{};
+            if (m_component->getBusInfo(vst3::kAudio, vst3::kOutput, 0, bi) == vst3::kResultOk) {
+                m_numOutChn = std::clamp(bi.channelCount, 1, 2);
+            }
+            m_component->activateBus(vst3::kAudio, vst3::kOutput, 0, 1);
+        }
+        if (inEventBuses > 0) {
+            m_component->activateBus(vst3::kEvent, vst3::kInput, 0, 1);
+        }
+
+        vst3::SpeakerArrangement inArr = vst3::kStereo;
+        vst3::SpeakerArrangement outArr = vst3::kStereo;
+        m_processor->setBusArrangements(m_numInChn > 0 ? &inArr : nullptr, m_numInChn > 0 ? 1 : 0, &outArr, 1);
+
+        Resume();
+        return true;
+    }
+
+    SharedVst3Module* m_module = nullptr;
+    vst3::IComponent* m_component = nullptr;
+    vst3::IAudioProcessor* m_processor = nullptr;
+    vst3::IEditController* m_controller = nullptr;
+    vst3::IConnectionPoint* m_compConn = nullptr;
+    vst3::IConnectionPoint* m_ctrlConn = nullptr;
+    vst3::IPlugView* m_plugView = nullptr;
+    Vst3HostApp m_hostApp;
+    bool m_singleComponent = false;
+    bool m_hasGui = false;
+    char m_cid[16] = {};
+
+    std::vector<vst3::ParameterInfo> m_params;
+    Vst3ParamChanges m_inParamChanges;
+    Vst3ParamChanges m_outParamChanges;
+    Vst3EventList m_inEvents;
+    Vst3EventList m_outEvents;
+
+    struct FdHandlerEntry {
+        vst3::IEventHandler* handler = nullptr;
+        vst3::FileDescriptor fd = -1;
+    };
+
+    struct TimerHandlerEntry {
+        vst3::ITimerHandler* handler = nullptr;
+        uint64_t intervalMs = 16;
+        std::chrono::steady_clock::time_point nextFire;
+    };
+
+    void ClearRunLoopHandlers() {
+        std::vector<FdHandlerEntry> fds;
+        std::vector<TimerHandlerEntry> timers;
+        {
+            std::lock_guard<std::mutex> lk(m_runLoopMutex);
+            fds.swap(m_fdHandlers);
+            timers.swap(m_timerHandlers);
+        }
+        for (auto& f : fds) {
+            if (f.handler) f.handler->release();
+        }
+        for (auto& t : timers) {
+            if (t.handler) t.handler->release();
+        }
+    }
+
+    void PumpRunLoop() {
+        // 1. Poll registered FDs (non-blocking) using ref-counted snapshot to allow safe unregistration inside callbacks
+        std::vector<FdHandlerEntry> fdSnap;
+        {
+            std::lock_guard<std::mutex> lk(m_runLoopMutex);
+            fdSnap.reserve(m_fdHandlers.size());
+            for (const auto& e : m_fdHandlers) {
+                if (e.handler && e.fd >= 0) {
+                    e.handler->addRef();
+                    fdSnap.push_back(e);
+                }
+            }
+        }
+        if (!fdSnap.empty()) {
+            std::vector<pollfd> pfds(fdSnap.size());
+            for (size_t i = 0; i < fdSnap.size(); ++i) {
+                pfds[i].fd = fdSnap[i].fd;
+                pfds[i].events = POLLIN;
+                pfds[i].revents = 0;
+            }
+            int ready = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 0);
+            if (ready > 0) {
+                for (size_t i = 0; i < fdSnap.size(); ++i) {
+                    if ((pfds[i].revents & POLLIN) != 0) {
+                        bool stillRegistered = false;
+                        {
+                            std::lock_guard<std::mutex> lk(m_runLoopMutex);
+                            for (const auto& cur : m_fdHandlers) {
+                                if (cur.handler == fdSnap[i].handler && cur.fd == fdSnap[i].fd) {
+                                    stillRegistered = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (stillRegistered) {
+                            fdSnap[i].handler->onFDIsSet(fdSnap[i].fd);
+                        }
+                    }
+                }
+            }
+            for (auto& e : fdSnap) e.handler->release();
+        }
+
+        // 2. Fire elapsed steady_clock timers using ref-counted snapshot
+        auto now = std::chrono::steady_clock::now();
+        std::vector<vst3::ITimerHandler*> dueTimers;
+        {
+            std::lock_guard<std::mutex> lk(m_runLoopMutex);
+            for (auto& t : m_timerHandlers) {
+                if (t.handler && now >= t.nextFire) {
+                    t.nextFire = now + std::chrono::milliseconds(t.intervalMs);
+                    t.handler->addRef();
+                    dueTimers.push_back(t.handler);
+                }
+            }
+        }
+        for (auto* th : dueTimers) {
+            bool stillRegistered = false;
+            {
+                std::lock_guard<std::mutex> lk(m_runLoopMutex);
+                for (const auto& cur : m_timerHandlers) {
+                    if (cur.handler == th) {
+                        stillRegistered = true;
+                        break;
+                    }
+                }
+            }
+            if (stillRegistered) {
+                th->onTimer();
+            }
+            th->release();
+        }
+    }
+
+    bool m_activated = false;
+    double m_sampleRate = 48000.0;
+    int64_t m_samplePos = 0;
+    X11PluginWindow m_x11Win;
+
+    std::mutex m_runLoopMutex;
+    std::vector<FdHandlerEntry> m_fdHandlers;
+    std::vector<TimerHandlerEntry> m_timerHandlers;
+};
+
+// ---------------------------------------------------------------------------
+// 9. Built-In OpenMPT DSP Parameter Metadata Catalog (for Parameter UI!)
+// ---------------------------------------------------------------------------
+
+struct BuiltInParamDef {
+    const char* name;
+    const char* unit;
+    float minPlain;
+    float maxPlain;
+    float defaultNorm;
+    bool isStepped;
+};
+
+const std::vector<BuiltInParamDef>& LookupBuiltInParams(uint32_t id1, uint32_t id2) {
+    static const std::vector<BuiltInParamDef> kEmpty;
+    static const std::vector<BuiltInParamDef> kChorus = {
+        {"Wet / Dry Mix", "%", 0.0f, 100.0f, 0.50f, false},
+        {"Depth", "%", 0.0f, 100.0f, 0.10f, false},
+        {"Frequency", "Hz", 0.0f, 10.0f, 0.11f, false},
+        {"Wave Shape", "", 0.0f, 1.0f, 1.00f, true},
+        {"Phase", "deg", -180.0f, 180.0f, 0.75f, true},
+        {"Feedback", "%", -99.0f, 99.0f, 0.626f, false},
+        {"Delay", "ms", 0.0f, 20.0f, 0.80f, false},
+    };
+    static const std::vector<BuiltInParamDef> kCompressor = {
+        {"Gain", "dB", -60.0f, 60.0f, 0.50f, false},
+        {"Attack", "ms", 0.01f, 500.0f, 0.02f, false},
+        {"Release", "ms", 50.0f, 3000.0f, 0.05f, false},
+        {"Threshold", "dB", -60.0f, 0.0f, 0.667f, false},
+        {"Ratio", ":1", 1.0f, 100.0f, 0.02f, false},
+        {"Predelay", "ms", 0.0f, 4.0f, 1.00f, false},
+    };
+    static const std::vector<BuiltInParamDef> kDistortion = {
+        {"Gain", "dB", -60.0f, 0.0f, 0.70f, false},
+        {"Edge", "%", 0.0f, 100.0f, 0.15f, false},
+        {"Post-EQ Center", "Hz", 100.0f, 8000.0f, 0.291f, false},
+        {"Post-EQ Bandwidth", "Hz", 100.0f, 8000.0f, 0.291f, false},
+        {"Pre-Lowpass Cutoff", "Hz", 100.0f, 8000.0f, 1.00f, false},
+    };
+    static const std::vector<BuiltInParamDef> kEcho = {
+        {"Wet / Dry Mix", "%", 0.0f, 100.0f, 0.50f, false},
+        {"Feedback", "%", 0.0f, 100.0f, 0.50f, false},
+        {"Left Delay", "ms", 1.0f, 2000.0f, 0.25f, false},
+        {"Right Delay", "ms", 1.0f, 2000.0f, 0.25f, false},
+        {"Pan Delay", "", 0.0f, 1.0f, 0.00f, true},
+    };
+    static const std::vector<BuiltInParamDef> kFlanger = {
+        {"Wet / Dry Mix", "%", 0.0f, 100.0f, 0.50f, false},
+        {"Depth", "%", 0.0f, 100.0f, 1.00f, false},
+        {"Feedback", "%", -99.0f, 99.0f, 0.247f, false},
+        {"Frequency", "Hz", 0.0f, 10.0f, 0.025f, false},
+        {"Wave Shape", "", 0.0f, 1.0f, 1.00f, true},
+        {"Delay", "ms", 0.0f, 4.0f, 0.50f, false},
+        {"Phase", "deg", -180.0f, 180.0f, 0.50f, true},
+    };
+    static const std::vector<BuiltInParamDef> kGargle = {
+        {"Rate", "Hz", 1.0f, 1000.0f, 0.02f, false},
+        {"Wave Shape", "", 0.0f, 1.0f, 0.00f, true},
+    };
+    static const std::vector<BuiltInParamDef> kI3DL2 = {
+        {"Room", "mB", -10000.0f, 0.0f, 0.90f, false},
+        {"Room HF", "mB", -10000.0f, 0.0f, 0.99f, false},
+        {"Room Rolloff", "", 0.0f, 10.0f, 0.00f, false},
+        {"Decay Time", "s", 0.1f, 20.0f, 0.07f, false},
+        {"Decay HF Ratio", "", 0.1f, 2.0f, 0.38f, false},
+        {"Reflections", "mB", -10000.0f, 1000.0f, 0.67f, false},
+        {"Reflections Delay", "s", 0.0f, 0.3f, 0.023f, false},
+        {"Reverb", "mB", -10000.0f, 2000.0f, 0.85f, false},
+        {"Reverb Delay", "s", 0.0f, 0.1f, 0.11f, false},
+        {"Diffusion", "%", 0.0f, 100.0f, 1.00f, false},
+        {"Density", "%", 0.0f, 100.0f, 1.00f, false},
+        {"HF Reference", "Hz", 20.0f, 20000.0f, 0.25f, false},
+        {"Quality", "", 0.0f, 3.0f, 0.67f, true},
+    };
+    static const std::vector<BuiltInParamDef> kParamEq = {
+        {"Center Frequency", "Hz", 80.0f, 16000.0f, 0.50f, false},
+        {"Bandwidth", "semi", 1.0f, 36.0f, 0.314f, false},
+        {"Gain", "dB", -15.0f, 15.0f, 0.50f, false},
+    };
+    static const std::vector<BuiltInParamDef> kWavesReverb = {
+        {"In Gain", "dB", -96.0f, 0.0f, 1.00f, false},
+        {"Reverb Mix", "dB", -96.0f, 0.0f, 1.00f, false},
+        {"Reverb Time", "ms", 0.001f, 3000.0f, 0.333f, false},
+        {"HighFreq RT Ratio", "", 0.001f, 0.999f, 0.001f, false},
+    };
+    static const std::vector<BuiltInParamDef> kDbmEcho = {
+        {"Delay", "ms", 0.0f, 510.0f, 80.0f / 255.0f, false},
+        {"Feedback", "%", 0.0f, 100.0f, 150.0f / 255.0f, false},
+        {"Wet / Dry Mix", "%", 0.0f, 100.0f, 80.0f / 255.0f, false},
+        {"Cross Echo", "%", 0.0f, 100.0f, 1.00f, false},
+    };
+    static const std::vector<BuiltInParamDef> kLfo = {
+        {"Amplitude", "%", -100.0f, 100.0f, 0.75f, false},
+        {"Offset", "%", 0.0f, 100.0f, 0.50f, false},
+        {"Frequency", "", 0.0f, 1.0f, 0.29f, false},
+        {"Tempo Sync", "", 0.0f, 1.0f, 0.00f, true},
+        {"Waveform", "", 0.0f, 6.0f, 0.00f, true},
+        {"Polarity", "", 0.0f, 1.0f, 0.00f, true},
+        {"Bypassed", "", 0.0f, 1.0f, 0.00f, true},
+        {"Loop Mode", "", 0.0f, 1.0f, 0.00f, true},
+        {"Current Phase", "", 0.0f, 1.0f, 0.00f, false},
+    };
+    static const std::vector<BuiltInParamDef> kSymEcho = {
+        {"Delay Type", "", 0.0f, 3.0f, 0.00f, true},
+        {"Delay", "rows", 0.0f, 127.0f, 0.03f, false},
+        {"Feedback", "%", 0.0f, 100.0f, 0.50f, false},
+    };
+
+    if (id1 == static_cast<uint32_t>(OpenMPT::kDmoMagic)) {
+        switch (id2) {
+            case 0xEFE6629C: return kChorus;
+            case 0xEF011F79: return kCompressor;
+            case 0xEF114C90: return kDistortion;
+            case 0xEF3E932C: return kEcho;
+            case 0xEFCA3D92: return kFlanger;
+            case 0xDAFD8210: return kGargle;
+            case 0xEF985E71: return kI3DL2;
+            case 0x120CED89: return kParamEq;
+            case 0x87FC0268: return kWavesReverb;
+            default: break;
+        }
+    }
+    auto fourCC = [](const char s[4]) -> uint32_t {
+        return uint32_t(uint8_t(s[0])) | (uint32_t(uint8_t(s[1])) << 8) |
+               (uint32_t(uint8_t(s[2])) << 16) | (uint32_t(uint8_t(s[3])) << 24);
+    };
+    if (id1 == fourCC("DBM0")) return kDbmEcho;
+    if (id1 == fourCC("OMPT")) return kLfo;
+    if (id1 == fourCC("SymM")) return kSymEcho;
+    return kEmpty;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// 10. Public Functions
+// ---------------------------------------------------------------------------
+
+uint32_t HashPluginId(const std::string& s) {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+std::vector<std::byte> EncodeNativeStateEnvelope(const NativeStateEnvelope& env) {
+    std::vector<std::byte> out;
+    out.reserve(24 + env.path.size() + env.id.size() + env.nativeState.size());
+    out.push_back(std::byte('K'));
+    out.push_back(std::byte('B'));
+    out.push_back(std::byte('P'));
+    out.push_back(std::byte('1'));
+    uint8_t fmtCode = (env.format == PluginInfo::CLAP) ? 0 : (env.format == PluginInfo::LV2 ? 1 : 2);
+    out.push_back(std::byte(fmtCode));
+    AppendU32LE(out, static_cast<uint32_t>(env.path.size()));
+    for (char c : env.path) out.push_back(std::byte(static_cast<uint8_t>(c)));
+    AppendU32LE(out, static_cast<uint32_t>(env.id.size()));
+    for (char c : env.id) out.push_back(std::byte(static_cast<uint8_t>(c)));
+    AppendU32LE(out, static_cast<uint32_t>(env.nativeState.size()));
+    for (uint8_t b : env.nativeState) out.push_back(std::byte(b));
+    return out;
+}
+
+bool DecodeNativeStateEnvelope(const std::vector<std::byte>& data, NativeStateEnvelope& out) {
+    if (data.size() < 17) return false;
+    if (data[0] != std::byte('K') || data[1] != std::byte('B') ||
+        data[2] != std::byte('P') || data[3] != std::byte('1')) {
+        return false;
+    }
+    uint8_t fmtCode = std::to_integer<uint8_t>(data[4]);
+    if (fmtCode == 0) out.format = PluginInfo::CLAP;
+    else if (fmtCode == 1) out.format = PluginInfo::LV2;
+    else if (fmtCode == 2) out.format = PluginInfo::VST3;
+    else return false;
+
+    size_t pos = 5;
+    uint32_t pathLen = 0, idLen = 0, stLen = 0;
+    if (!ReadU32LE(data, pos, pathLen) || pos + pathLen > data.size()) return false;
+    out.path.assign(reinterpret_cast<const char*>(data.data() + pos), pathLen);
+    pos += pathLen;
+
+    if (!ReadU32LE(data, pos, idLen) || pos + idLen > data.size()) return false;
+    out.id.assign(reinterpret_cast<const char*>(data.data() + pos), idLen);
+    pos += idLen;
+
+    if (!ReadU32LE(data, pos, stLen) || pos + stLen > data.size()) return false;
+    out.nativeState.resize(stLen);
+    if (stLen > 0) std::memcpy(out.nativeState.data(), data.data() + pos, stLen);
+    return true;
+}
+
+std::vector<Lv2PluginDesc> ParseLv2Bundle(const std::string& bundleDir) {
+    std::vector<Lv2PluginDesc> out;
+    fs::path bdir(bundleDir);
+    fs::path manifest = bdir / "manifest.ttl";
+    std::error_code ec;
+    if (!fs::exists(manifest, ec)) return out;
+
+    std::map<std::string, Lv2PluginDesc> byUri;
+    std::vector<fs::path> seeAlso;
+    ParseTtlFile(manifest, bundleDir, byUri, seeAlso);
+
+    std::vector<fs::path> visited{manifest};
+    for (size_t idx = 0; idx < seeAlso.size(); ++idx) {
+        fs::path next = seeAlso[idx];
+        bool seen = false;
+        for (const auto& v : visited) {
+            if (fs::equivalent(v, next, ec)) { seen = true; break; }
+        }
+        if (seen) continue;
+        visited.push_back(next);
+        ParseTtlFile(next, bundleDir, byUri, seeAlso);
+    }
+
+    for (auto& [uri, desc] : byUri) {
+        if (desc.binaryPath.empty()) continue;
+        if (desc.name.empty()) desc.name = bdir.stem().string();
+        if (desc.vendor.empty()) desc.vendor = "LV2";
+        out.push_back(std::move(desc));
+    }
+    return out;
+}
+
+bool InstantiateNativePlugin(const PluginInfo& info, OpenMPT::SNDMIXPLUGIN& mixPlugin,
+                             OpenMPT::CSoundFile& sndFile, std::string& outError,
+                             bool preserveSlotSettings) {
+    outError.clear();
+    KobaltrakMixPlugin* plug = nullptr;
+    int32_t magic = 0;
+
+    if (info.format == PluginInfo::CLAP) {
+        magic = kClapMagic;
+        plug = ClapMixPlugin::Create(info, mixPlugin, sndFile, outError);
+    } else if (info.format == PluginInfo::LV2) {
+        magic = kLv2Magic;
+        plug = Lv2MixPlugin::Create(info, mixPlugin, sndFile, outError);
+    } else if (info.format == PluginInfo::VST3) {
+        magic = kVst3Magic;
+        plug = Vst3MixPlugin::Create(info, mixPlugin, sndFile, outError);
+    } else {
+        outError = "Unsupported native plugin format.";
+        return false;
+    }
+
+    if (!plug) return false;
+
+    {
+        std::lock_guard<std::mutex> lk(FactoryListMutex());
+        GetFormatFactory(info.format).InsertPluginInstanceIntoList(*plug);
+    }
+
+    mixPlugin.pMixPlugin = plug;
+    mixPlugin.Info.dwPluginId1 = magic;
+    mixPlugin.Info.dwPluginId2 = static_cast<int32_t>(HashPluginId(plug->PluginId()));
+    if (!preserveSlotSettings || mixPlugin.Info.szName.empty()) {
+        mixPlugin.Info.szName = plug->PluginName();
+    }
+    mixPlugin.Info.szLibraryName = plug->PluginId().size() < 63 ? plug->PluginId() : plug->PluginName();
+    if (mixPlugin.Info.gain == 0) mixPlugin.Info.gain = 10;
+    if (!preserveSlotSettings) {
+        if (plug->IsInstrument()) {
+            mixPlugin.SetMixMode(OpenMPT::PluginMixMode::Instrument);
+            mixPlugin.fDryRatio = 0.0f;
+        } else {
+            mixPlugin.SetMixMode(OpenMPT::PluginMixMode::Default);
+        }
+    }
+    plug->RecalculateGain();
+    return true;
+}
+
+bool CreateNativeMixPluginFromSlot(OpenMPT::SNDMIXPLUGIN& mixPlugin, OpenMPT::CSoundFile& sndFile) {
+    int32_t id1 = mixPlugin.Info.dwPluginId1;
+    if (id1 != kClapMagic && id1 != kLv2Magic && id1 != kVst3Magic) {
+        return false;
+    }
+
+    PluginInfo::Format fmt = (id1 == kClapMagic) ? PluginInfo::CLAP
+                           : (id1 == kLv2Magic ? PluginInfo::LV2 : PluginInfo::VST3);
+
+    PluginInfo info;
+    info.format = fmt;
+
+    NativeStateEnvelope env;
+    bool hasEnv = DecodeNativeStateEnvelope(mixPlugin.pluginData, env);
+    if (hasEnv) {
+        info.format = env.format;
+        info.path = env.path;
+        info.id = env.id;
+    } else {
+        info.id = OpenMPT::mpt::ToCharset(OpenMPT::mpt::Charset::UTF8, mixPlugin.GetLibraryName());
+    }
+
+    std::error_code ec;
+    if (info.path.empty() || !fs::exists(info.path, ec)) {
+        if (auto* host = PluginHost::GlobalInstance()) {
+            PluginInfo resolved;
+            if (host->FindPluginByIdOrPath(info.format, info.id, info.path, resolved)) {
+                info = resolved;
+            }
+        }
+    }
+    if (info.path.empty() || !fs::exists(info.path, ec)) {
+        return false;
+    }
+
+    std::string err;
+    return InstantiateNativePlugin(info, mixPlugin, sndFile, err, true);
+}
+
+INativeMixPlugin* AsNativeMixPlugin(OpenMPT::IMixPlugin* plug) {
+    return dynamic_cast<INativeMixPlugin*>(plug);
+}
+
+std::vector<PluginParamSnapshot> QueryAnyPluginParameters(OpenMPT::IMixPlugin* plug, const OpenMPT::SNDMIXPLUGIN& slot) {
+    if (!plug) return {};
+    if (auto* native = AsNativeMixPlugin(plug)) {
+        return native->QueryParameters();
+    }
+
+    // Built-in OpenMPT DSP / DMO plugin parameter introspection
+    uint32_t cnt = plug->GetNumParameters();
+    const auto& defs = LookupBuiltInParams(
+        static_cast<uint32_t>(slot.Info.dwPluginId1.get()),
+        static_cast<uint32_t>(slot.Info.dwPluginId2.get())
+    );
+    std::vector<PluginParamSnapshot> out;
+    out.reserve(cnt);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        float norm = std::clamp(plug->GetParameter(i), 0.0f, 1.0f);
+        PluginParamSnapshot ps;
+        ps.index = i;
+        ps.id = i;
+        ps.normalizedValue = norm;
+        if (i < defs.size()) {
+            const auto& d = defs[i];
+            ps.name = d.name;
+            ps.unit = d.unit;
+            ps.minPlain = d.minPlain;
+            ps.maxPlain = d.maxPlain;
+            ps.defaultNormalized = d.defaultNorm;
+            ps.isStepped = d.isStepped;
+            ps.isToggle = d.isStepped && std::fabs((d.maxPlain - d.minPlain) - 1.0f) < 1e-3f;
+            ps.stepCount = d.isStepped ? static_cast<int>(std::round(d.maxPlain - d.minPlain)) : 0;
+            double plain = d.minPlain + double(norm) * (d.maxPlain - d.minPlain);
+            if (ps.isToggle) ps.displayValue = (norm >= 0.5f) ? "On" : "Off";
+            else ps.displayValue = FormatFloatClean(plain, d.unit);
+        } else {
+            ps.name = "Parameter " + std::to_string(i + 1);
+            ps.defaultNormalized = 0.5f;
+            ps.displayValue = FormatFloatClean(norm * 100.0, "%");
+        }
+        out.push_back(std::move(ps));
+    }
+    return out;
+}
+
+bool ResetAnyPluginParameter(OpenMPT::IMixPlugin* plug, const OpenMPT::SNDMIXPLUGIN& slot, uint32_t paramIndex) {
+    if (!plug) return false;
+    if (auto* native = AsNativeMixPlugin(plug)) {
+        return native->ResetParameterToDefault(paramIndex);
+    }
+    const auto& defs = LookupBuiltInParams(
+        static_cast<uint32_t>(slot.Info.dwPluginId1.get()),
+        static_cast<uint32_t>(slot.Info.dwPluginId2.get())
+    );
+    float defNorm = (paramIndex < defs.size()) ? defs[paramIndex].defaultNorm : 0.5f;
+    plug->SetParameter(paramIndex, defNorm);
+    return true;
+}
+
+} // namespace kobaltrak

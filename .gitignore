@@ -1,0 +1,28 @@
+# Build & packaging outputs
+/build/
+/AppDir/
+/.tools/
+/bin/
+/shots/
+/kobaltrak
+/Kobaltrak-x86_64.AppImage
+/SHA256SUMS.txt
+
+# Upstream third-party clones populated by scripts/bootstrap.sh
+# (third_party/libdecor/, stb_image.h, and stb_image_write.h remain tracked)
+/third_party/clap/
+/third_party/freetype/
+/third_party/imgui/
+/third_party/openmpt/
+/third_party/SDL2/
+
+# Editor / OS / temp files
+__pycache__/
+*.pyc
+*.o
+*.a
+*.swp
+*~
+.DS_Store
+.cache/
+.vscode/
