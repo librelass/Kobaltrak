@@ -1,9 +1,4 @@
-Kobaltrak — Native Linux Music Tracker
-Forked from OpenMPT 1.32.12.00
-
-===============================================================================
-BSD 3-Clause License (Kobaltrak & OpenMPT)
-===============================================================================
+BSD 3-Clause License
 
 Copyright (c) 2026, Kobaltrak Contributors
 Copyright (c) 2004-2026, OpenMPT Project Developers and Contributors
@@ -12,14 +7,17 @@ All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in the
-      documentation and/or other materials provided with the distribution.
-    * Neither the name of Kobaltrak, the OpenMPT project, nor the
-      names of its contributors may be used to endorse or promote products
-      derived from this software without specific prior written permission.
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
 AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
@@ -31,37 +29,3 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-Attribution Notice:
-Kobaltrak is an independent native Linux fork built upon OpenMPT 1.32.12.00
-soundlib and module playback architecture. Kobaltrak is not affiliated with or
-endorsed by the upstream OpenMPT project.
-
-===============================================================================
-Google Sans Flex Font — SIL Open Font License 1.1
-===============================================================================
-
-Copyright 2025 The Google Sans Flex Project Authors
-(https://github.com/googlefonts/googlesans-flex)
-
-This Font Software is licensed under the SIL Open Font License, Version 1.1.
-Full license text is bundled in assets/fonts/OFL.txt (and usr/share/kobaltrak/fonts/OFL.txt).
-
-===============================================================================
-Third-Party BSD-3-Clause-Compatible Libraries
-===============================================================================
-
-- OpenMPT 1.32.12.00 soundlib: BSD 3-Clause License (with Boost Software License 1.0 components)
-- SDL2 (Simple DirectMedia Layer): zlib License
-- Dear ImGui: MIT License
-- FreeType 2: FreeType License (FTL, BSD-style)
-- zlib: zlib License
-- libFLAC / libogg / libvorbis / libopus / libopusfile / libopusenc: BSD 3-Clause License
-- minimp3: CC0 1.0 Universal (Public Domain)
-- CLAP (CLever Audio Plugin) headers: MIT License
-- stb_image_write: MIT / Public Domain
-- libdecor (optional Wayland decorations loaded dynamically via dlopen): MIT License
-- Catppuccin Mocha palette: MIT License
-
-Full individual third-party license texts for all bundled libraries are included
-in usr/share/kobaltrak/Licenses/ inside the AppImage.

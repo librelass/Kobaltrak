@@ -36,6 +36,7 @@ cp -a "$APP_ROOT/assets/ExampleSongs" "$APPDIR/usr/share/kobaltrak/ExampleSongs"
 
 # 4. Licenses (BSD 3-Clause + OpenMPT + Google Sans Flex OFL 1.1 + ONLY actually compiled/bundled third-party deps)
 cp "$APP_ROOT/LICENSE" "$APPDIR/usr/share/kobaltrak/LICENSE"
+cp "$APP_ROOT/THIRD_PARTY_NOTICES.md" "$APPDIR/usr/share/kobaltrak/THIRD_PARTY_NOTICES.md"
 
 UPSTREAM_LIC="$APP_ROOT/assets/licenses"
 OUT_LIC="$APPDIR/usr/share/kobaltrak/Licenses"
