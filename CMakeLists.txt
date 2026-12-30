@@ -5,6 +5,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Hide host and statically-linked symbols from .dynsym so dlopen()'d audio plugins
+# never collide with Kobaltrak's bundled libc++, FreeType, SDL2, zlib, or codec libs.
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+include(CheckLinkerFlag)
+check_linker_flag(CXX "-Wl,--exclude-libs,ALL" KOBALTRAK_HAS_EXCLUDE_LIBS)
+
 set(OPENMPT_DIR "${CMAKE_SOURCE_DIR}/third_party/openmpt")
 set(IMGUI_DIR   "${CMAKE_SOURCE_DIR}/third_party/imgui")
 set(SDL2_DIR    "${CMAKE_SOURCE_DIR}/third_party/SDL2")
@@ -302,3 +310,6 @@ target_link_libraries(kobaltrak PRIVATE
 )
 target_compile_options(kobaltrak PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -idirafter /usr/include)
 target_link_options(kobaltrak PRIVATE -Wl,--as-needed -Wl,--gc-sections)
+if(KOBALTRAK_HAS_EXCLUDE_LIBS)
+    target_link_options(kobaltrak PRIVATE -Wl,--exclude-libs,ALL)
+endif()

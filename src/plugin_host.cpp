@@ -1,6 +1,7 @@
 #include "plugin_host.h"
 #include "app_paths.h"
 #include "plugin_instances.h"
+#include "plugin_abi/lv2_abi.h"
 #include "plugin_abi/vst3_abi.h"
 
 #include <clap/clap.h>
@@ -20,6 +21,8 @@
 #include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -231,8 +234,11 @@ void PluginHost::LoadCache() {
         PluginInfo pi;
         if (fmtS == "CLAP") pi.format = PluginInfo::CLAP;
         else if (fmtS == "LV2") pi.format = PluginInfo::LV2;
-        else if (fmtS == "VST3") pi.format = PluginInfo::VST3;
-        else continue;
+        else if (fmtS == "VST3") {
+            // Discard legacy unprobed fallback VST3 entries from older cache files
+            if (id.rfind("vst3://", 0) == 0) continue;
+            pi.format = PluginInfo::VST3;
+        } else continue;
         pi.id = id; pi.name = name; pi.vendor = vendor;
         pi.version = ver; pi.path = path;
         pi.isInstrument = (instS == "1");
@@ -278,114 +284,156 @@ std::vector<PluginInfo> PluginHost::ScanDirectorySync(const std::string& dir) {
 }
 
 void PluginHost::ScanWorker() {
-    std::vector<PluginInfo> found;
-    std::string home = HomeDir();
-    for (const auto& d : {home + "/.clap", std::string("/usr/lib/clap"), std::string("/usr/lib64/clap"), std::string("/usr/local/lib/clap")}) {
-        if (m_cancel.load(std::memory_order_acquire)) break;
-        ScanClapDirIsolated(d, found);
+    struct ScanReset {
+        std::atomic<bool>& flag;
+        ~ScanReset() { flag.store(false, std::memory_order_release); }
+    } resetGuard{m_scanning};
+
+    try {
+        std::vector<PluginInfo> found;
+        std::string home = HomeDir();
+        for (const auto& d : {home + "/.clap", std::string("/usr/lib/clap"), std::string("/usr/lib64/clap"), std::string("/usr/local/lib/clap")}) {
+            if (m_cancel.load(std::memory_order_acquire)) break;
+            ScanClapDirIsolated(d, found);
+        }
+        for (const auto& d : {home + "/.lv2", std::string("/usr/lib/lv2"), std::string("/usr/lib64/lv2"), std::string("/usr/local/lib/lv2")}) {
+            if (m_cancel.load(std::memory_order_acquire)) break;
+            ScanLv2Dir(d, found);
+        }
+        for (const auto& d : {home + "/.vst3", std::string("/usr/lib/vst3"), std::string("/usr/lib64/vst3"), std::string("/usr/local/lib/vst3")}) {
+            if (m_cancel.load(std::memory_order_acquire)) break;
+            ScanVst3DirIsolated(d, found);
+        }
+        if (!m_cancel.load(std::memory_order_acquire)) {
+            SaveCache(found);
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_plugins = std::move(found);
+        }
+    } catch (...) {
+        // Never allow background plugin scanning exceptions to terminate the app
     }
-    for (const auto& d : {home + "/.lv2", std::string("/usr/lib/lv2"), std::string("/usr/lib64/lv2"), std::string("/usr/local/lib/lv2")}) {
-        if (m_cancel.load(std::memory_order_acquire)) break;
-        ScanLv2Dir(d, found);
-    }
-    for (const auto& d : {home + "/.vst3", std::string("/usr/lib/vst3"), std::string("/usr/lib64/vst3"), std::string("/usr/local/lib/vst3")}) {
-        if (m_cancel.load(std::memory_order_acquire)) break;
-        ScanVst3DirIsolated(d, found);
-    }
-    if (!m_cancel.load(std::memory_order_acquire)) {
-        SaveCache(found);
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_plugins = std::move(found);
-    }
-    m_scanning.store(false);
 }
 
 int PluginHost::RunSubprocessClapProbe(const std::string& path) {
-    void* handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
-    if (!handle) return 1;
-    auto* entry = static_cast<const clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
-    if (entry && entry->init && entry->get_factory && entry->init(path.c_str())) {
-        auto* factory = static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
-        if (factory && factory->get_plugin_count && factory->get_plugin_descriptor) {
-            uint32_t cnt = factory->get_plugin_count(factory);
-            for (uint32_t i = 0; i < cnt; ++i) {
-                const clap_plugin_descriptor_t* desc = factory->get_plugin_descriptor(factory, i);
-                if (!desc) continue;
-                bool isInst = false;
-                if (desc->features) {
-                    for (const char* const* f = desc->features; *f; ++f) {
-                        if (std::string(*f) == CLAP_PLUGIN_FEATURE_INSTRUMENT) isInst = true;
+    try {
+        void* handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) return 1;
+        auto* entry = static_cast<const clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
+        if (entry && entry->init && entry->get_factory && entry->init(path.c_str())) {
+            auto* factory = static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
+            if (factory && factory->get_plugin_count && factory->get_plugin_descriptor) {
+                uint32_t cnt = std::min<uint32_t>(factory->get_plugin_count(factory), 4096u);
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const clap_plugin_descriptor_t* desc = factory->get_plugin_descriptor(factory, i);
+                    if (!desc) continue;
+                    bool isInst = false;
+                    if (desc->features) {
+                        for (const char* const* f = desc->features; *f; ++f) {
+                            if (std::string(*f) == CLAP_PLUGIN_FEATURE_INSTRUMENT) isInst = true;
+                        }
                     }
+                    std::cout << "CLAP\t"
+                              << SanitizeTab(desc->id ? desc->id : "") << '\t'
+                              << SanitizeTab(desc->name ? desc->name : fs::path(path).stem().string()) << '\t'
+                              << SanitizeTab(desc->vendor ? desc->vendor : "") << '\t'
+                              << SanitizeTab(desc->version ? desc->version : "") << '\t'
+                              << (isInst ? "1" : "0") << '\n';
                 }
-                std::cout << "CLAP\t"
-                          << SanitizeTab(desc->id ? desc->id : "") << '\t'
-                          << SanitizeTab(desc->name ? desc->name : fs::path(path).stem().string()) << '\t'
-                          << SanitizeTab(desc->vendor ? desc->vendor : "") << '\t'
-                          << SanitizeTab(desc->version ? desc->version : "") << '\t'
-                          << (isInst ? "1" : "0") << '\n';
+            }
+            std::cout.flush();
+            if (entry->deinit) entry->deinit();
+        }
+        dlclose(handle);
+        return 0;
+    } catch (...) {
+        return 99;
+    }
+}
+
+int PluginHost::RunSubprocessLv2Probe(const std::string& lv2SoPath) {
+    try {
+        void* handle = dlopen(lv2SoPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) return 1;
+        auto fn = reinterpret_cast<LV2_Descriptor_Function>(dlsym(handle, "lv2_descriptor"));
+        if (!fn) {
+            dlclose(handle);
+            return 2;
+        }
+        for (uint32_t idx = 0; idx < 4096u; ++idx) {
+            const LV2_Descriptor* d = fn(idx);
+            if (!d) break;
+            if (d->URI && d->URI[0] && d->instantiate && d->connect_port && d->run) {
+                std::cout << "LV2\t" << SanitizeTab(d->URI) << '\n';
             }
         }
-        if (entry->deinit) entry->deinit();
+        std::cout.flush();
+        dlclose(handle);
+        return 0;
+    } catch (...) {
+        return 99;
     }
-    dlclose(handle);
-    return 0;
 }
 
 int PluginHost::RunSubprocessVst3Probe(const std::string& vst3SoPath) {
-    void* handle = dlopen(vst3SoPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
-    if (!handle) return 1;
-    auto modEntry = reinterpret_cast<vst3::ModuleEntryFn>(dlsym(handle, "ModuleEntry"));
-    auto modExit  = reinterpret_cast<vst3::ModuleExitFn>(dlsym(handle, "ModuleExit"));
-    auto getFac   = reinterpret_cast<vst3::GetPluginFactoryFn>(dlsym(handle, "GetPluginFactory"));
-    if (!getFac) {
-        dlclose(handle);
-        return 2;
-    }
-    if (modEntry && !modEntry(handle)) {
-        dlclose(handle);
-        return 3;
-    }
-    vst3::IPluginFactory* factory = getFac();
-    if (factory) {
-        vst3::IPluginFactory2* factory2 = nullptr;
-        factory->queryInterface(vst3::kIPluginFactory2IID.bytes, reinterpret_cast<void**>(&factory2));
-
-        vst3::PFactoryInfo finfo{};
-        factory->getFactoryInfo(&finfo);
-        std::string defaultVendor = finfo.vendor[0] ? std::string(finfo.vendor) : "VST3";
-
-        int32_t cnt = factory->countClasses();
-        for (int32_t i = 0; i < cnt; ++i) {
-            if (factory2) {
-                vst3::PClassInfo2 ci2{};
-                if (factory2->getClassInfo2(i, &ci2) != vst3::kResultOk) continue;
-                if (std::strcmp(ci2.category, vst3::kAudioMediaClass) != 0) continue;
-                std::string sub = ci2.subCategories;
-                bool isInst = (sub.find("Instrument") != std::string::npos || sub.find("Synth") != std::string::npos);
-                std::cout << "VST3\t"
-                          << BytesToHex16(ci2.cid) << '\t'
-                          << SanitizeTab(ci2.name[0] ? ci2.name : fs::path(vst3SoPath).stem().string()) << '\t'
-                          << SanitizeTab(ci2.vendor[0] ? ci2.vendor : defaultVendor) << '\t'
-                          << SanitizeTab(ci2.version) << '\t'
-                          << (isInst ? "1" : "0") << '\n';
-            } else {
-                vst3::PClassInfo ci{};
-                if (factory->getClassInfo(i, &ci) != vst3::kResultOk) continue;
-                if (std::strcmp(ci.category, vst3::kAudioMediaClass) != 0) continue;
-                std::cout << "VST3\t"
-                          << BytesToHex16(ci.cid) << '\t'
-                          << SanitizeTab(ci.name[0] ? ci.name : fs::path(vst3SoPath).stem().string()) << '\t'
-                          << SanitizeTab(defaultVendor) << '\t'
-                          << "" << '\t'
-                          << "0" << '\n';
-            }
+    try {
+        void* handle = dlopen(vst3SoPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) return 1;
+        auto modEntry = reinterpret_cast<vst3::ModuleEntryFn>(dlsym(handle, "ModuleEntry"));
+        auto modExit  = reinterpret_cast<vst3::ModuleExitFn>(dlsym(handle, "ModuleExit"));
+        auto getFac   = reinterpret_cast<vst3::GetPluginFactoryFn>(dlsym(handle, "GetPluginFactory"));
+        if (!getFac) {
+            dlclose(handle);
+            return 2;
         }
-        if (factory2) factory2->release();
-        factory->release();
+        if (modEntry && !modEntry(handle)) {
+            dlclose(handle);
+            return 3;
+        }
+        vst3::IPluginFactory* factory = getFac();
+        if (factory) {
+            vst3::IPluginFactory2* factory2 = nullptr;
+            factory->queryInterface(vst3::kIPluginFactory2IID.bytes, reinterpret_cast<void**>(&factory2));
+
+            vst3::PFactoryInfo finfo{};
+            factory->getFactoryInfo(&finfo);
+            std::string defaultVendor = finfo.vendor[0] ? std::string(finfo.vendor) : "VST3";
+
+            int32_t cnt = std::clamp<int32_t>(factory->countClasses(), 0, 4096);
+            for (int32_t i = 0; i < cnt; ++i) {
+                if (factory2) {
+                    vst3::PClassInfo2 ci2{};
+                    if (factory2->getClassInfo2(i, &ci2) != vst3::kResultOk) continue;
+                    if (std::strcmp(ci2.category, vst3::kAudioMediaClass) != 0) continue;
+                    std::string sub = ci2.subCategories;
+                    bool isInst = (sub.find("Instrument") != std::string::npos || sub.find("Synth") != std::string::npos);
+                    std::cout << "VST3\t"
+                              << BytesToHex16(ci2.cid) << '\t'
+                              << SanitizeTab(ci2.name[0] ? ci2.name : fs::path(vst3SoPath).stem().string()) << '\t'
+                              << SanitizeTab(ci2.vendor[0] ? ci2.vendor : defaultVendor) << '\t'
+                              << SanitizeTab(ci2.version) << '\t'
+                              << (isInst ? "1" : "0") << '\n';
+                } else {
+                    vst3::PClassInfo ci{};
+                    if (factory->getClassInfo(i, &ci) != vst3::kResultOk) continue;
+                    if (std::strcmp(ci.category, vst3::kAudioMediaClass) != 0) continue;
+                    std::cout << "VST3\t"
+                              << BytesToHex16(ci.cid) << '\t'
+                              << SanitizeTab(ci.name[0] ? ci.name : fs::path(vst3SoPath).stem().string()) << '\t'
+                              << SanitizeTab(defaultVendor) << '\t'
+                              << "" << '\t'
+                              << "0" << '\n';
+                }
+            }
+            std::cout.flush();
+            if (factory2) factory2->release();
+            factory->release();
+        }
+        if (modExit) modExit();
+        dlclose(handle);
+        return 0;
+    } catch (...) {
+        return 99;
     }
-    if (modExit) modExit();
-    dlclose(handle);
-    return 0;
 }
 
 void PluginHost::ScanClapDirIsolated(const std::string& dir, std::vector<PluginInfo>& out) {
@@ -394,9 +442,13 @@ void PluginHost::ScanClapDirIsolated(const std::string& dir, std::vector<PluginI
     std::string selfExe = SelfExePath();
     if (selfExe.empty()) return;
 
-    for (const auto& entry : fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+    fs::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
         if (m_cancel.load(std::memory_order_acquire)) return;
-        if (!entry.is_regular_file(ec) || entry.path().extension() != ".clap") continue;
+        const auto& entry = *it;
+        std::error_code entryEc;
+        if (!entry.is_regular_file(entryEc) || entry.path().extension() != ".clap") continue;
         std::string clapPath = entry.path().string();
 
         std::string captured;
@@ -426,11 +478,59 @@ void PluginHost::ScanClapDirIsolated(const std::string& dir, std::vector<PluginI
 void PluginHost::ScanLv2Dir(const std::string& dir, std::vector<PluginInfo>& out) {
     std::error_code ec;
     if (!fs::exists(dir, ec)) return;
-    for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+    std::string selfExe = SelfExePath();
+
+    // Probe each unique LV2 .so binary at most once out-of-process so multi-plugin bundles stay fast
+    // and broken/incompatible .so binaries never crash Kobaltrak in-process on Load.
+    struct BinaryProbeResult {
+        bool ok = false;
+        std::unordered_set<std::string> exportedUris;
+    };
+    std::unordered_map<std::string, BinaryProbeResult> probedBinaries;
+
+    fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+    fs::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
         if (m_cancel.load(std::memory_order_acquire)) return;
-        if (!entry.is_directory(ec) || entry.path().extension() != ".lv2") continue;
+        const auto& entry = *it;
+        std::error_code entryEc;
+        if (!entry.is_directory(entryEc) || entry.path().extension() != ".lv2") continue;
         auto parsed = ParseLv2Bundle(entry.path().string());
         for (const auto& desc : parsed) {
+            if (m_cancel.load(std::memory_order_acquire)) return;
+            if (desc.ports.empty() || desc.binaryPath.empty() || !fs::exists(desc.binaryPath, entryEc)) continue;
+
+            bool featuresOk = true;
+            for (const auto& feat : desc.requiredFeatures) {
+                if (!IsSupportedLv2Feature(feat)) {
+                    featuresOk = false;
+                    break;
+                }
+            }
+            if (!featuresOk) continue;
+
+            if (!selfExe.empty()) {
+                auto pit = probedBinaries.find(desc.binaryPath);
+                if (pit == probedBinaries.end()) {
+                    BinaryProbeResult res;
+                    std::string captured;
+                    if (RunIsolatedChildProbe(selfExe, "--probe-lv2", desc.binaryPath, m_cancel, captured)) {
+                        res.ok = true;
+                        std::istringstream ss(captured);
+                        std::string line;
+                        while (std::getline(ss, line)) {
+                            if (line.rfind("LV2\t", 0) == 0 && line.size() > 4) {
+                                res.exportedUris.insert(line.substr(4));
+                            }
+                        }
+                    }
+                    pit = probedBinaries.emplace(desc.binaryPath, std::move(res)).first;
+                }
+                if (!pit->second.ok || pit->second.exportedUris.count(desc.uri) == 0) {
+                    continue;
+                }
+            }
+
             PluginInfo pi;
             pi.format = PluginInfo::LV2;
             pi.id = desc.uri;
@@ -459,11 +559,17 @@ void PluginHost::ScanVst3DirIsolated(const std::string& dir, std::vector<PluginI
         it.disable_recursion_pending();
         fs::path linuxDir = entry.path() / "Contents" / "x86_64-linux";
         if (!fs::exists(linuxDir, entryEc)) continue;
-        for (const auto& so : fs::directory_iterator(linuxDir, entryEc)) {
-            if (!so.is_regular_file(entryEc) || so.path().extension() != ".so") continue;
-            std::string soPath = so.path().string();
+        std::error_code soItEc;
+        fs::directory_iterator soIt(linuxDir, fs::directory_options::skip_permission_denied, soItEc);
+        fs::directory_iterator soEnd;
+        for (; !soItEc && soIt != soEnd; soIt.increment(soItEc)) {
+            if (m_cancel.load(std::memory_order_acquire)) return;
+            std::error_code soEc;
+            if (!soIt->is_regular_file(soEc) || soIt->path().extension() != ".so") continue;
+            std::string soPath = soIt->path().string();
             std::string captured;
             if (RunIsolatedChildProbe(selfExe, "--probe-vst3", soPath, m_cancel, captured)) {
+                bool addedAny = false;
                 std::istringstream ss(captured);
                 std::string line;
                 while (std::getline(ss, line)) {
@@ -481,18 +587,12 @@ void PluginHost::ScanVst3DirIsolated(const std::string& dir, std::vector<PluginI
                     pi.path = soPath;
                     pi.isInstrument = (instS == "1");
                     out.push_back(std::move(pi));
+                    addedAny = true;
                 }
-            } else {
-                // Fallback entry if probe returned non-zero
-                PluginInfo pi;
-                pi.format = PluginInfo::VST3;
-                pi.name = entry.path().stem().string();
-                pi.id = "vst3://" + pi.name;
-                pi.vendor = "VST3";
-                pi.path = soPath;
-                out.push_back(std::move(pi));
+                if (addedAny) break;
             }
-            break;
+            // Do NOT add a fallback entry if the isolated child probe crashed, timed out, or returned
+            // an error — otherwise clicking Load would run the failing binary directly in-process.
         }
     }
 }

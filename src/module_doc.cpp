@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -2397,22 +2398,26 @@ PluginSlotDetail ModuleDoc::GetPluginSlotDetail(int slotIdx) const {
         d.isInstrument = plug.pMixPlugin->IsInstrument();
         d.latencySamples = plug.pMixPlugin->GetLatency();
         d.currentProgram = plug.pMixPlugin->GetCurrentProgram();
-        if (auto* nat = AsNativeMixPlugin(plug.pMixPlugin)) {
-            d.format = nat->NativeFormat();
-            d.vendor = nat->PluginVendor();
-            d.pluginId = nat->PluginId();
-            d.pluginPath = nat->PluginPath();
-            d.hasNativeGui = nat->HasNativeGui();
-            d.nativeGuiOpen = nat->IsNativeGuiOpen();
-            d.programs = nat->QueryPrograms();
-            d.statusNote = std::string("Active (Native Linux ") + PluginHost::FormatName(d.format) + ")";
-        } else {
-            d.isBuiltIn = true;
-            d.format = PluginInfo::BuiltInDsp;
-            d.vendor = "OpenMPT Built-in DSP";
-            d.statusNote = "Active (OpenMPT built-in DSP)";
+        try {
+            if (auto* nat = AsNativeMixPlugin(plug.pMixPlugin)) {
+                d.format = nat->NativeFormat();
+                d.vendor = nat->PluginVendor();
+                d.pluginId = nat->PluginId();
+                d.pluginPath = nat->PluginPath();
+                d.hasNativeGui = nat->HasNativeGui();
+                d.nativeGuiOpen = nat->IsNativeGuiOpen();
+                d.programs = nat->QueryPrograms();
+                d.statusNote = std::string("Active (Native Linux ") + PluginHost::FormatName(d.format) + ")";
+            } else {
+                d.isBuiltIn = true;
+                d.format = PluginInfo::BuiltInDsp;
+                d.vendor = "OpenMPT Built-in DSP";
+                d.statusNote = "Active (OpenMPT built-in DSP)";
+            }
+            d.params = QueryAnyPluginParameters(plug.pMixPlugin, plug);
+        } catch (...) {
+            d.params.clear();
         }
-        d.params = QueryAnyPluginParameters(plug.pMixPlugin, plug);
     } else {
         d.isWindowsOnly = true;
         d.format = PluginInfo::WindowsUnsupported;
@@ -2440,20 +2445,40 @@ bool ModuleDoc::LoadNativePluginIntoSlot(int slotIdx, const PluginInfo& info, st
         return false;
     }
     auto& slot = m_snd->m_MixPlugins[slotIdx - 1];
-    slot.Destroy();
+    try {
+        slot.Destroy();
+    } catch (...) {
+        slot.pMixPlugin = nullptr;
+    }
     slot.Info = {};
     slot.fDryRatio = 0.0f;
     slot.Info.gain = 10;
 
-    if (!InstantiateNativePlugin(info, slot, *m_snd, outError)) {
+    try {
+        if (!InstantiateNativePlugin(info, slot, *m_snd, outError)) {
+            slot.Info = {};
+            SyncPluginFlagsLocked();
+            BumpRevisionLocked();
+            return false;
+        }
+        if (slot.pMixPlugin) {
+            slot.pMixPlugin->SaveAllParameters();
+            slot.pMixPlugin->NotifySongPlaying(m_playing.load() && !m_paused.load());
+        }
+    } catch (const std::exception& e) {
+        try { slot.Destroy(); } catch (...) { slot.pMixPlugin = nullptr; }
         slot.Info = {};
         SyncPluginFlagsLocked();
         BumpRevisionLocked();
+        outError = std::string("Plugin threw exception during load: ") + e.what();
         return false;
-    }
-    if (slot.pMixPlugin) {
-        slot.pMixPlugin->SaveAllParameters();
-        slot.pMixPlugin->NotifySongPlaying(m_playing.load() && !m_paused.load());
+    } catch (...) {
+        try { slot.Destroy(); } catch (...) { slot.pMixPlugin = nullptr; }
+        slot.Info = {};
+        SyncPluginFlagsLocked();
+        BumpRevisionLocked();
+        outError = "Plugin threw an unknown exception during load.";
+        return false;
     }
     m_snd->SetMixLevels(m_snd->GetMixLevels());
     RefreshPluginWarningsLocked();
@@ -2471,7 +2496,11 @@ bool ModuleDoc::LoadBuiltInPluginIntoSlot(int slotIdx, const BuiltInDspInfo& dsp
         return false;
     }
     auto& slot = m_snd->m_MixPlugins[slotIdx - 1];
-    slot.Destroy();
+    try {
+        slot.Destroy();
+    } catch (...) {
+        slot.pMixPlugin = nullptr;
+    }
     slot.Info = {};
     slot.fDryRatio = 0.0f;
     slot.Info.dwPluginId1 = static_cast<int32_t>(dsp.pluginId1);
@@ -2480,15 +2509,31 @@ bool ModuleDoc::LoadBuiltInPluginIntoSlot(int slotIdx, const BuiltInDspInfo& dsp
     slot.Info.szLibraryName = dsp.libraryName;
     slot.Info.gain = 10;
 
-    if (!OpenMPT::CreateMixPluginProc(slot, *m_snd) || !slot.pMixPlugin) {
+    try {
+        if (!OpenMPT::CreateMixPluginProc(slot, *m_snd) || !slot.pMixPlugin) {
+            slot.Info = {};
+            SyncPluginFlagsLocked();
+            BumpRevisionLocked();
+            outError = std::string("Failed to instantiate built-in DSP: ") + dsp.name;
+            return false;
+        }
+        slot.pMixPlugin->Resume();
+        slot.pMixPlugin->SaveAllParameters();
+    } catch (const std::exception& e) {
+        try { slot.Destroy(); } catch (...) { slot.pMixPlugin = nullptr; }
         slot.Info = {};
         SyncPluginFlagsLocked();
         BumpRevisionLocked();
-        outError = std::string("Failed to instantiate built-in DSP: ") + dsp.name;
+        outError = std::string("Built-in DSP threw exception during load: ") + e.what();
+        return false;
+    } catch (...) {
+        try { slot.Destroy(); } catch (...) { slot.pMixPlugin = nullptr; }
+        slot.Info = {};
+        SyncPluginFlagsLocked();
+        BumpRevisionLocked();
+        outError = "Built-in DSP threw an unknown exception during load.";
         return false;
     }
-    slot.pMixPlugin->Resume();
-    slot.pMixPlugin->SaveAllParameters();
     m_snd->SetMixLevels(m_snd->GetMixLevels());
     RefreshPluginWarningsLocked();
     SyncPluginFlagsLocked();
@@ -2505,7 +2550,11 @@ void ModuleDoc::ClearPluginSlot(int slotIdx) {
         m_previewPluginFrames = 0;
     }
     auto& slot = m_snd->m_MixPlugins[slotIdx - 1];
-    slot.Destroy();
+    try {
+        slot.Destroy();
+    } catch (...) {
+        slot.pMixPlugin = nullptr;
+    }
     slot.Info = {};
     slot.fDryRatio = 0.0f;
     // Clear any channel/instrument references pointing to this cleared slot
@@ -2635,7 +2684,12 @@ bool ModuleDoc::OpenPluginNativeGui(int slotIdx) {
     if (auto* nat = AsNativeMixPlugin(slot.pMixPlugin)) {
         char title[96];
         std::snprintf(title, sizeof(title), "FX%02d: %s — Kobaltrak", slotIdx, nat->PluginName().c_str());
-        bool ok = nat->OpenNativeGui(title);
+        bool ok = false;
+        try {
+            ok = nat->OpenNativeGui(title);
+        } catch (...) {
+            ok = false;
+        }
         SyncPluginFlagsLocked();
         BumpRevisionLocked();
         return ok;
@@ -2647,7 +2701,10 @@ void ModuleDoc::ClosePluginNativeGui(int slotIdx) {
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     if (!m_snd || slotIdx < 1 || slotIdx > static_cast<int>(OpenMPT::MAX_MIXPLUGINS)) return;
     if (auto* nat = AsNativeMixPlugin(m_snd->m_MixPlugins[slotIdx - 1].pMixPlugin)) {
-        nat->CloseNativeGui();
+        try {
+            nat->CloseNativeGui();
+        } catch (...) {
+        }
         SyncPluginFlagsLocked();
         BumpRevisionLocked();
     }
@@ -2671,8 +2728,11 @@ void ModuleDoc::IdlePlugins() {
     bool anyOpen = false;
     for (auto* nat : natives) {
         if (nat) {
-            nat->PumpNativeGui();
-            if (nat->IsNativeGuiOpen()) anyOpen = true;
+            try {
+                nat->PumpNativeGui();
+                if (nat->IsNativeGuiOpen()) anyOpen = true;
+            } catch (...) {
+            }
         }
     }
     bool prevOpen = m_hasOpenNativeGui.exchange(anyOpen, std::memory_order_acq_rel);

@@ -3,6 +3,7 @@
 // Clean-room minimal LV2 C ABI declarations (ISC/BSD-3-Clause compatible).
 // Standard LV2 binary interface definitions for native Linux x86-64 hosting.
 
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 
@@ -87,16 +88,29 @@ typedef struct LV2_Options_Option {
     const void* value;
 } LV2_Options_Option;
 
+// LV2 Log extension (http://lv2plug.in/ns/ext/log#log)
+typedef void* LV2_Log_Handle;
+
+typedef struct LV2_Log_Log {
+    LV2_Log_Handle handle;
+    int (*printf)(LV2_Log_Handle handle, LV2_URID type, const char* fmt, ...);
+    int (*vprintf)(LV2_Log_Handle handle, LV2_URID type, const char* fmt, va_list ap);
+} LV2_Log_Log;
+
 } // extern "C"
 
 namespace kobaltrak::lv2_uri {
 inline constexpr const char* kUridMap       = "http://lv2plug.in/ns/ext/urid#map";
 inline constexpr const char* kUridUnmap     = "http://lv2plug.in/ns/ext/urid#unmap";
 inline constexpr const char* kOptions       = "http://lv2plug.in/ns/ext/options#options";
+inline constexpr const char* kLogLog        = "http://lv2plug.in/ns/ext/log#log";
 inline constexpr const char* kBufSizeMax    = "http://lv2plug.in/ns/ext/buf-size#maxBlockLength";
 inline constexpr const char* kBufSizeMin    = "http://lv2plug.in/ns/ext/buf-size#minBlockLength";
 inline constexpr const char* kBufSizeNom    = "http://lv2plug.in/ns/ext/buf-size#nominalBlockLength";
 inline constexpr const char* kBufSizeBound  = "http://lv2plug.in/ns/ext/buf-size#boundedBlockLength";
+inline constexpr const char* kHardRtCapable = "http://lv2plug.in/ns/lv2core#hardRTCapable";
+inline constexpr const char* kInPlaceBroken = "http://lv2plug.in/ns/lv2core#inPlaceBroken";
+inline constexpr const char* kIsLive        = "http://lv2plug.in/ns/lv2core#isLive";
 inline constexpr const char* kAtomInt       = "http://lv2plug.in/ns/ext/atom#Int";
 inline constexpr const char* kAtomSequence  = "http://lv2plug.in/ns/ext/atom#Sequence";
 inline constexpr const char* kAtomChunk     = "http://lv2plug.in/ns/ext/atom#Chunk";

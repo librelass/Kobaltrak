@@ -107,8 +107,9 @@ public:
     // Register extra discovered plugins in memory (used by tests & custom directory scans)
     void RegisterPlugins(const std::vector<PluginInfo>& extras);
 
-    // Child-process CLI helpers: probe a single CLAP or VST3 plugin safely and write descriptor lines to stdout
+    // Child-process CLI helpers: probe a single CLAP, LV2, or VST3 binary safely and write descriptor lines to stdout
     static int RunSubprocessClapProbe(const std::string& clapPath);
+    static int RunSubprocessLv2Probe(const std::string& lv2SoPath);
     static int RunSubprocessVst3Probe(const std::string& vst3SoPath);
 
     std::vector<PluginInfo> DiscoveredPlugins() const;

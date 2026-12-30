@@ -32,7 +32,7 @@ struct Lv2PortDesc {
     uint32_t index = 0;
     std::string symbol;
     std::string name;
-    enum Kind { AudioIn, AudioOut, ControlIn, ControlOut, AtomIn, AtomOut, Unknown } kind = Unknown;
+    enum Kind { AudioIn, AudioOut, ControlIn, ControlOut, AtomIn, AtomOut, CvIn, CvOut, Unknown } kind = Unknown;
     float minVal = 0.0f;
     float maxVal = 1.0f;
     float defaultVal = 0.0f;
@@ -51,11 +51,20 @@ struct Lv2PluginDesc {
     std::string bundleDir;
     std::string binaryPath;
     bool isInstrument = false;
+    std::vector<std::string> requiredFeatures;
     std::vector<Lv2PortDesc> ports;
 };
 
 // Parse all LV2 plugin descriptions in a .lv2 bundle directory
 std::vector<Lv2PluginDesc> ParseLv2Bundle(const std::string& bundleDir);
+
+// Check whether an LV2 requiredFeature URI is satisfied by Kobaltrak's LV2 host
+bool IsSupportedLv2Feature(const std::string& uri);
+
+// Dynamic libX11 safety helpers (zero DT_NEEDED on libX11):
+// Call InitX11HostSafety() before SDL_Init() and InstallNonFatalX11ErrorHandler() after SDL_Init().
+void InitX11HostSafety();
+void InstallNonFatalX11ErrorHandler();
 
 // Hash string to deterministic 32-bit pluginId2
 uint32_t HashPluginId(const std::string& s);

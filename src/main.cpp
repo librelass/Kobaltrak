@@ -4,6 +4,7 @@
 #include "midi_io.h"
 #include "module_doc.h"
 #include "plugin_host.h"
+#include "plugin_instances.h"
 #include "theme.h"
 #include "ui_app.h"
 #include "ui_dialogs.h"
@@ -26,9 +27,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -133,6 +136,7 @@ bool VerifyOpusDecode(const std::string& path, size_t& decodedFramesOut) {
 }
 
 int RunSelfTests(const std::string& outDir, bool fullSuite) {
+    kobaltrak::InitX11HostSafety();
     auto examples = kobaltrak::DialogsUI::ListBundledExamples();
     if (examples.empty()) {
         std::cerr << "[TEST] FAIL: No bundled ExampleSongs found in " << kobaltrak::AppPaths::ExampleSongsDir() << "\n";
@@ -749,6 +753,24 @@ int RunSelfTests(const std::string& outDir, bool fullSuite) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Ignore SIGPIPE so plugin helper IPC/socket disconnects or subprocess probes never kill the host
+    std::signal(SIGPIPE, SIG_IGN);
+    std::set_terminate([]() {
+        if (auto eptr = std::current_exception()) {
+            try {
+                std::rethrow_exception(eptr);
+            } catch (const std::exception& e) {
+                std::cerr << "Kobaltrak: fatal unhandled exception: " << e.what() << "\n";
+            } catch (...) {
+                std::cerr << "Kobaltrak: fatal unhandled unknown exception.\n";
+            }
+        } else {
+            std::cerr << "Kobaltrak: std::terminate called without active exception.\n";
+        }
+        std::cerr.flush();
+        std::abort();
+    });
+
     kobaltrak::AppPaths::Init(argc > 0 ? argv[0] : "kobaltrak");
 
     std::string screenshotPath;
@@ -768,6 +790,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--probe-vst3" && i + 1 < argc) {
             // Isolated out-of-process VST3 probe (never initializes SDL/GL/audio)
             return kobaltrak::PluginHost::RunSubprocessVst3Probe(argv[++i]);
+        } else if (arg == "--probe-lv2" && i + 1 < argc) {
+            // Isolated out-of-process LV2 probe (never initializes SDL/GL/audio)
+            return kobaltrak::PluginHost::RunSubprocessLv2Probe(argv[++i]);
         } else if (arg == "--probe-audio" && i + 1 < argc) {
             // Isolated out-of-process SDL audio device enumeration (never glitches active playback)
             return kobaltrak::AudioEngine::RunSubprocessAudioProbe(argv[++i]);
@@ -814,6 +839,10 @@ int main(int argc, char** argv) {
     }
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "1");
     SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
+
+    // Initialize Xlib thread safety and a non-fatal X11 error handler BEFORE SDL_Init
+    // so plugins opening X11/XWayland connections never abort the host via _XDefaultError.
+    kobaltrak::InitX11HostSafety();
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
         std::cerr << "Kobaltrak: SDL_Init failed: " << SDL_GetError() << "\n";
@@ -864,6 +893,8 @@ int main(int argc, char** argv) {
     SDL_GL_MakeCurrent(window, glCtx);
     ResolveGlProcs();
     SDL_GL_SetSwapInterval(screenshotPath.empty() ? 1 : 0);
+    // Keep non-fatal X11 error handling active even on Wayland or after SDL2 GLX/X11 init.
+    kobaltrak::InstallNonFatalX11ErrorHandler();
 
     int winW = initW, winH = initH, drawW = initW, drawH = initH;
     SDL_GetWindowSize(window, &winW, &winH);
@@ -921,7 +952,13 @@ int main(int argc, char** argv) {
     }
 
     kobaltrak::KobaltrakUI ui(doc, audio, midi, plugins, cfg, fonts, displayDriverStr, dpiScale);
-    ui.LoadInitialModule(openFilePath);
+    try {
+        ui.LoadInitialModule(openFilePath);
+    } catch (const std::exception& e) {
+        std::cerr << "Kobaltrak: failed to load initial module: " << e.what() << "\n";
+    } catch (...) {
+        std::cerr << "Kobaltrak: failed to load initial module (unknown exception).\n";
+    }
     ui.SetInitialTab(initialTab);
     if (!openDialogName.empty()) ui.OpenDialogByName(openDialogName);
 
@@ -995,8 +1032,14 @@ int main(int argc, char** argv) {
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
-        if (!ui.DrawFrame(winW, winH)) {
-            running = false;
+        try {
+            if (!ui.DrawFrame(winW, winH)) {
+                running = false;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Kobaltrak: caught exception in UI frame: " << e.what() << "\n";
+        } catch (...) {
+            std::cerr << "Kobaltrak: caught unknown exception in UI frame.\n";
         }
 
         ImGui::Render();

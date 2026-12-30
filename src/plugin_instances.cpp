@@ -83,6 +83,7 @@ struct QueuedParamMsg {
     uint32_t paramId = 0;
     uint32_t paramIndex = 0;
     double plainOrNorm = 0.0;
+    void* cookie = nullptr;
 };
 
 std::string Utf16ToUtf8(const char16_t* s, size_t maxChars = 128) {
@@ -179,9 +180,24 @@ class X11PluginWindow {
 public:
     ~X11PluginWindow() { Destroy(); }
 
+    static void InitThreadSafety() {
+        static bool inited = false;
+        if (inited) return;
+        inited = true;
+        if (!LoadX11()) return;
+        if (fn_XInitThreads) fn_XInitThreads();
+        if (fn_XSetErrorHandler) fn_XSetErrorHandler(&NonFatalErrorHandler);
+    }
+
+    static void EnsureNonFatalErrorHandler() {
+        if (!LoadX11()) return;
+        if (fn_XSetErrorHandler) fn_XSetErrorHandler(&NonFatalErrorHandler);
+    }
+
     bool Create(const std::string& title, uint32_t width, uint32_t height) {
         Destroy();
         if (!LoadX11()) return false;
+        EnsureNonFatalErrorHandler();
         m_display = fn_XOpenDisplay(nullptr);
         if (!m_display) return false;
         int screen = fn_XDefaultScreen(m_display);
@@ -203,7 +219,8 @@ public:
         // StructureNotifyMask (1<<17)
         fn_XSelectInput(m_display, m_window, (1L << 17));
         fn_XMapWindow(m_display, m_window);
-        fn_XFlush(m_display);
+        if (fn_XSync) fn_XSync(m_display, 0);
+        else fn_XFlush(m_display);
         m_closeRequested = false;
         return true;
     }
@@ -223,6 +240,16 @@ public:
         while (fn_XPending(m_display) > 0) {
             fn_XNextEvent(m_display, evBuf);
             int evType = *reinterpret_cast<const int*>(evBuf);
+            // DestroyNotify = 17: only treat destruction of our own host window as a close
+            // (XDestroyWindowEvent.window is at byte offset 40 on x86-64 LP64).
+            if (evType == 17) {
+                unsigned long destroyedWin = *reinterpret_cast<const unsigned long*>(evBuf + 40);
+                if (destroyedWin == m_window) {
+                    m_window = 0;
+                    m_closeRequested = true;
+                    break;
+                }
+            }
             // ClientMessage = 33; data.l[0] at offset 56 on x86-64 LP64 XClientMessageEvent
             if (evType == 33) {
                 unsigned long atom = *reinterpret_cast<const unsigned long*>(evBuf + 56);
@@ -231,7 +258,7 @@ public:
                 }
             }
         }
-        fn_XFlush(m_display);
+        if (m_display && m_window) fn_XFlush(m_display);
         return m_closeRequested;
     }
 
@@ -252,6 +279,9 @@ public:
     unsigned long WindowId() const { return m_window; }
 
 private:
+    using XErrorHandlerFn = int (*)(void*, void*);
+    using PFN_XInitThreads = int (*)();
+    using PFN_XSetErrorHandler = XErrorHandlerFn (*)(XErrorHandlerFn);
     using PFN_XOpenDisplay = void* (*)(const char*);
     using PFN_XCloseDisplay = int (*)(void*);
     using PFN_XDefaultScreen = int (*)(void*);
@@ -265,8 +295,13 @@ private:
     using PFN_XSetWMProtocols = int (*)(void*, unsigned long, unsigned long*, int);
     using PFN_XSelectInput = int (*)(void*, unsigned long, long);
     using PFN_XFlush = int (*)(void*);
+    using PFN_XSync = int (*)(void*, int);
     using PFN_XPending = int (*)(void*);
     using PFN_XNextEvent = int (*)(void*, void*);
+
+    static int NonFatalErrorHandler(void*, void*) {
+        return 0;
+    }
 
     static bool LoadX11() {
         static bool attempted = false;
@@ -276,6 +311,8 @@ private:
         void* h = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
         if (!h) h = dlopen("libX11.so", RTLD_LAZY | RTLD_LOCAL);
         if (!h) return false;
+        fn_XInitThreads = reinterpret_cast<PFN_XInitThreads>(dlsym(h, "XInitThreads"));
+        fn_XSetErrorHandler = reinterpret_cast<PFN_XSetErrorHandler>(dlsym(h, "XSetErrorHandler"));
         fn_XOpenDisplay = reinterpret_cast<PFN_XOpenDisplay>(dlsym(h, "XOpenDisplay"));
         fn_XCloseDisplay = reinterpret_cast<PFN_XCloseDisplay>(dlsym(h, "XCloseDisplay"));
         fn_XDefaultScreen = reinterpret_cast<PFN_XDefaultScreen>(dlsym(h, "XDefaultScreen"));
@@ -289,6 +326,7 @@ private:
         fn_XSetWMProtocols = reinterpret_cast<PFN_XSetWMProtocols>(dlsym(h, "XSetWMProtocols"));
         fn_XSelectInput = reinterpret_cast<PFN_XSelectInput>(dlsym(h, "XSelectInput"));
         fn_XFlush = reinterpret_cast<PFN_XFlush>(dlsym(h, "XFlush"));
+        fn_XSync = reinterpret_cast<PFN_XSync>(dlsym(h, "XSync"));
         fn_XPending = reinterpret_cast<PFN_XPending>(dlsym(h, "XPending"));
         fn_XNextEvent = reinterpret_cast<PFN_XNextEvent>(dlsym(h, "XNextEvent"));
         ok = (fn_XOpenDisplay && fn_XCloseDisplay && fn_XDefaultScreen && fn_XRootWindow &&
@@ -298,6 +336,8 @@ private:
         return ok;
     }
 
+    static inline PFN_XInitThreads fn_XInitThreads = nullptr;
+    static inline PFN_XSetErrorHandler fn_XSetErrorHandler = nullptr;
     static inline PFN_XOpenDisplay fn_XOpenDisplay = nullptr;
     static inline PFN_XCloseDisplay fn_XCloseDisplay = nullptr;
     static inline PFN_XDefaultScreen fn_XDefaultScreen = nullptr;
@@ -311,6 +351,7 @@ private:
     static inline PFN_XSetWMProtocols fn_XSetWMProtocols = nullptr;
     static inline PFN_XSelectInput fn_XSelectInput = nullptr;
     static inline PFN_XFlush fn_XFlush = nullptr;
+    static inline PFN_XSync fn_XSync = nullptr;
     static inline PFN_XPending fn_XPending = nullptr;
     static inline PFN_XNextEvent fn_XNextEvent = nullptr;
 
@@ -584,7 +625,7 @@ public:
         CloseNativeGui();
         Suspend();
         if (m_plugin) {
-            m_plugin->destroy(m_plugin);
+            if (m_plugin->destroy) m_plugin->destroy(m_plugin);
             m_plugin = nullptr;
         }
         ReleaseClapModule(m_module);
@@ -607,7 +648,8 @@ public:
         const auto& pm = m_paramMeta[nIndex];
         double val = pm.defaultVal;
         if (m_extParams && m_extParams->get_value && m_plugin) {
-            m_extParams->get_value(m_plugin, pm.id, &val);
+            double got = val;
+            if (m_extParams->get_value(m_plugin, pm.id, &got) && std::isfinite(got)) val = got;
         }
         double range = pm.maxVal - pm.minVal;
         if (range <= 1e-12) return 0.0f;
@@ -641,8 +683,9 @@ public:
                               m_paramPendingFlush && m_paramPendingFlush[i].load(std::memory_order_acquire));
             if (!isPending && m_extParams && m_extParams->get_value && m_plugin) {
                 double got = cur;
-                if (m_extParams->get_value(m_plugin, pm.id, &got)) cur = got;
+                if (m_extParams->get_value(m_plugin, pm.id, &got) && std::isfinite(got)) cur = got;
             }
+            if (!std::isfinite(cur)) cur = pm.defaultVal;
             double range = pm.maxVal - pm.minVal;
             ps.normalizedValue = (range > 1e-12) ? static_cast<float>(std::clamp((cur - pm.minVal) / range, 0.0, 1.0)) : 0.0f;
             ps.defaultNormalized = (range > 1e-12) ? static_cast<float>(std::clamp((pm.defaultVal - pm.minVal) / range, 0.0, 1.0)) : 0.0f;
@@ -662,6 +705,7 @@ public:
     bool SetNormalizedParameter(uint32_t paramIndex, float normVal) override {
         double plain = 0.0;
         clap_id pid = 0;
+        void* cookie = nullptr;
         {
             std::lock_guard<std::mutex> lk(m_metaMutex);
             if (paramIndex >= m_paramMeta.size()) return false;
@@ -674,12 +718,13 @@ public:
                 m_paramPendingFlush[paramIndex].store(true, std::memory_order_release);
             }
             pid = pm.id;
+            cookie = pm.cookie;
         }
-        m_paramQueue.Push({pid, paramIndex, plain});
-        // Flush immediately when song transport isn't actively calling Process(),
-        // per CLAP spec (stop_processing -> flush) so get_value() and state::save() stay in sync!
+        m_paramQueue.Push({pid, paramIndex, plain, cookie});
+        // Flush on main thread when song transport isn't actively calling Process(),
+        // per CLAP spec (stop_processing if active -> flush) so get_value() and state::save() stay in sync!
         if (!m_isSongPlaying && m_extParams && m_extParams->flush && m_plugin) {
-            if (m_processingActive.exchange(false, std::memory_order_acq_rel)) {
+            if (m_processingActive.exchange(false, std::memory_order_acq_rel) && m_plugin->stop_processing) {
                 m_plugin->stop_processing(m_plugin);
             }
             FlushQueuedParamsMainThread();
@@ -700,6 +745,7 @@ public:
     }
 
     void Resume() override {
+        // CLAP spec: activate()/deactivate() run on main thread; start_processing() runs on audio thread in Process()
         if (!m_plugin) return;
         double sr = static_cast<double>(std::max<uint32_t>(8000, m_SndFile.GetSampleRate()));
         if (m_activated && std::fabs(sr - m_sampleRate) > 1.0) {
@@ -707,13 +753,8 @@ public:
         }
         if (!m_activated) {
             m_sampleRate = sr;
-            if (m_plugin->activate(m_plugin, sr, 1, MIXBUFFERSIZE)) {
+            if (!m_plugin->activate || m_plugin->activate(m_plugin, sr, 1, MIXBUFFERSIZE)) {
                 m_activated = true;
-            }
-        }
-        if (m_activated && !m_processingActive.load(std::memory_order_acquire)) {
-            if (m_plugin->start_processing(m_plugin)) {
-                m_processingActive.store(true, std::memory_order_release);
             }
         }
         m_isResumed = m_activated;
@@ -721,27 +762,33 @@ public:
 
     void Suspend() override {
         if (!m_plugin) return;
-        if (m_processingActive.exchange(false, std::memory_order_acq_rel)) {
+        if (m_processingActive.exchange(false, std::memory_order_acq_rel) && m_plugin->stop_processing) {
             m_plugin->stop_processing(m_plugin);
         }
         if (m_activated) {
-            m_plugin->deactivate(m_plugin);
+            if (m_plugin->deactivate) m_plugin->deactivate(m_plugin);
             m_activated = false;
         }
         m_isResumed = false;
     }
 
     void PositionChanged() override {
-        if (m_plugin && m_activated) {
+        if (m_plugin && m_activated && m_plugin->reset) {
             m_plugin->reset(m_plugin);
         }
     }
 
     void Process(float* pOutL, float* pOutR, uint32 numFrames) override {
-        if (!m_plugin || !m_mixBuffer.Ok() || numFrames == 0) return;
-        if (!m_activated || !m_processingActive.load(std::memory_order_acquire)) {
-            Resume();
-            if (!m_activated) return;
+        if (!m_plugin || !m_plugin->process || !m_mixBuffer.Ok() || numFrames == 0) return;
+        numFrames = std::min<uint32>(numFrames, MIXBUFFERSIZE);
+        // Never call activate() from the audio thread (CLAP spec main-thread only)
+        if (!m_activated) return;
+        if (!m_processingActive.load(std::memory_order_acquire)) {
+            if (!m_plugin->start_processing || m_plugin->start_processing(m_plugin)) {
+                m_processingActive.store(true, std::memory_order_release);
+            } else {
+                return;
+            }
         }
 
         // Gather input events (MIDI + Parameter changes) — pre-reserved, zero RT heap allocation
@@ -762,7 +809,7 @@ public:
             u.param.header.type = CLAP_EVENT_PARAM_VALUE;
             u.param.header.flags = 0;
             u.param.param_id = pm.paramId;
-            u.param.cookie = nullptr;
+            u.param.cookie = pm.cookie;
             u.param.note_id = -1;
             u.param.port_index = -1;
             u.param.channel = -1;
@@ -833,18 +880,38 @@ public:
         float* outPtrs[2] = { m_mixBuffer.GetOutputBuffer(0), m_mixBuffer.GetOutputBuffer(1) };
         std::memset(outPtrs[0], 0, numFrames * sizeof(float));
         std::memset(outPtrs[1], 0, numFrames * sizeof(float));
+        if (!m_scratchIn.empty()) {
+            std::memset(m_scratchIn.data(), 0, numFrames * sizeof(float));
+        }
 
-        clap_audio_buffer_t inBuf{};
-        inBuf.data32 = inPtrs;
-        inBuf.channel_count = static_cast<uint32_t>(std::max(0, m_numInChn));
-        inBuf.latency = 0;
-        inBuf.constant_mask = 0;
+        // Bind all declared CLAP input & output ports/channels (sidechain/aux ports get scratch buffers)
+        size_t inOff = 0;
+        for (size_t p = 0; p < m_inPortChns.size(); ++p) {
+            uint32_t chCnt = m_inPortChns[p];
+            for (uint32_t c = 0; c < chCnt; ++c) {
+                m_inChanPtrs[inOff + c] = (p == m_mainInPort && c < 2) ? inPtrs[c] : m_scratchIn.data();
+            }
+            m_inClapBufs[p].data32 = (chCnt > 0) ? &m_inChanPtrs[inOff] : nullptr;
+            m_inClapBufs[p].data64 = nullptr;
+            m_inClapBufs[p].channel_count = chCnt;
+            m_inClapBufs[p].latency = 0;
+            m_inClapBufs[p].constant_mask = (p == m_mainInPort) ? 0ULL : ~0ULL;
+            inOff += chCnt;
+        }
 
-        clap_audio_buffer_t outBuf{};
-        outBuf.data32 = outPtrs;
-        outBuf.channel_count = static_cast<uint32_t>(std::max(1, m_numOutChn));
-        outBuf.latency = 0;
-        outBuf.constant_mask = 0;
+        size_t outOff = 0;
+        for (size_t p = 0; p < m_outPortChns.size(); ++p) {
+            uint32_t chCnt = m_outPortChns[p];
+            for (uint32_t c = 0; c < chCnt; ++c) {
+                m_outChanPtrs[outOff + c] = (p == m_mainOutPort && c < 2) ? outPtrs[c] : m_scratchOut.data();
+            }
+            m_outClapBufs[p].data32 = (chCnt > 0) ? &m_outChanPtrs[outOff] : nullptr;
+            m_outClapBufs[p].data64 = nullptr;
+            m_outClapBufs[p].channel_count = chCnt;
+            m_outClapBufs[p].latency = 0;
+            m_outClapBufs[p].constant_mask = 0;
+            outOff += chCnt;
+        }
 
         clap_event_transport_t transport{};
         transport.header.size = sizeof(clap_event_transport_t);
@@ -860,10 +927,10 @@ public:
         proc.steady_time = m_steadyTime;
         proc.frames_count = numFrames;
         proc.transport = &transport;
-        proc.audio_inputs = (m_numInChn > 0) ? &inBuf : nullptr;
-        proc.audio_inputs_count = (m_numInChn > 0) ? 1 : 0;
-        proc.audio_outputs = &outBuf;
-        proc.audio_outputs_count = 1;
+        proc.audio_inputs = m_inClapBufs.empty() ? nullptr : m_inClapBufs.data();
+        proc.audio_inputs_count = static_cast<uint32_t>(m_inClapBufs.size());
+        proc.audio_outputs = m_outClapBufs.empty() ? nullptr : m_outClapBufs.data();
+        proc.audio_outputs_count = static_cast<uint32_t>(m_outClapBufs.size());
         proc.in_events = &inEvents;
         proc.out_events = &outEvents;
 
@@ -878,22 +945,22 @@ public:
     }
 
     bool HasNativeGui() const override {
-        if (!m_extGui || !m_plugin || !m_extGui->is_api_supported) return false;
-        return m_extGui->is_api_supported(m_plugin, CLAP_WINDOW_API_X11, false);
+        return m_hasGui;
     }
 
     bool IsNativeGuiOpen() const override { return m_guiCreated && m_x11Win.IsOpen(); }
 
     bool OpenNativeGui(const std::string& title) override {
-        if (!HasNativeGui()) return false;
+        if (!m_hasGui || !m_extGui || !m_plugin || !m_extGui->create || !m_extGui->set_parent) return false;
         if (IsNativeGuiOpen()) return true;
+        X11PluginWindow::EnsureNonFatalErrorHandler();
         if (!m_extGui->create(m_plugin, CLAP_WINDOW_API_X11, false)) return false;
         m_guiCreated = true;
 
         uint32_t w = 640, h = 420;
         if (m_extGui->get_size) m_extGui->get_size(m_plugin, &w, &h);
         if (!m_x11Win.Create(title, w, h)) {
-            m_extGui->destroy(m_plugin);
+            if (m_extGui->destroy) m_extGui->destroy(m_plugin);
             m_guiCreated = false;
             return false;
         }
@@ -902,7 +969,7 @@ public:
         win.x11 = m_x11Win.WindowId();
         if (!m_extGui->set_parent(m_plugin, &win)) {
             m_x11Win.Destroy();
-            m_extGui->destroy(m_plugin);
+            if (m_extGui->destroy) m_extGui->destroy(m_plugin);
             m_guiCreated = false;
             return false;
         }
@@ -935,7 +1002,7 @@ protected:
         std::vector<uint8_t> out;
         if (!m_extState || !m_extState->save || !m_plugin) return out;
         if (!m_isSongPlaying && m_extParams && m_extParams->flush) {
-            if (m_processingActive.exchange(false, std::memory_order_acq_rel)) {
+            if (m_processingActive.exchange(false, std::memory_order_acq_rel) && m_plugin->stop_processing) {
                 m_plugin->stop_processing(m_plugin);
             }
             FlushQueuedParamsMainThread();
@@ -983,6 +1050,7 @@ private:
 
     struct ClapParamMeta {
         clap_id id = 0;
+        void* cookie = nullptr;
         std::string name;
         double minVal = 0.0;
         double maxVal = 1.0;
@@ -1038,9 +1106,11 @@ private:
             },
             [](const clap_host_t*) -> bool { return true; },
             [](const clap_host_t*) -> bool { return true; },
-            [](const clap_host_t* h, bool) {
+            [](const clap_host_t* h, bool wasDestroyed) {
                 if (h && h->host_data) {
-                    static_cast<ClapMixPlugin*>(h->host_data)->CloseNativeGui();
+                    auto* self = static_cast<ClapMixPlugin*>(h->host_data);
+                    if (wasDestroyed) self->m_guiCreated = false;
+                    self->CloseNativeGui();
                 }
             }
         };
@@ -1064,7 +1134,7 @@ private:
             outError = "CLAP create_plugin returned null for " + m_id;
             return false;
         }
-        if (!m_plugin->init(m_plugin)) {
+        if (!m_plugin->init || !m_plugin->init(m_plugin)) {
             outError = "CLAP plugin->init() failed for " + m_id;
             return false;
         }
@@ -1076,20 +1146,62 @@ private:
             m_extAudio   = static_cast<const clap_plugin_audio_ports_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_AUDIO_PORTS));
         }
 
+        m_inPortChns.clear();
+        m_outPortChns.clear();
+        m_mainInPort = 0;
+        m_mainOutPort = 0;
         if (m_extAudio && m_extAudio->count && m_extAudio->get) {
-            uint32_t inC = m_extAudio->count(m_plugin, true);
-            uint32_t outC = m_extAudio->count(m_plugin, false);
-            if (inC > 0) {
+            uint32_t inC = std::min<uint32_t>(m_extAudio->count(m_plugin, true), 64u);
+            uint32_t outC = std::min<uint32_t>(m_extAudio->count(m_plugin, false), 64u);
+            bool foundMainIn = false;
+            for (uint32_t p = 0; p < inC; ++p) {
                 clap_audio_port_info_t pi{};
-                if (m_extAudio->get(m_plugin, 0, true, &pi)) m_numInChn = std::clamp<int>(pi.channel_count, 0, 2);
-            } else {
-                m_numInChn = 0;
+                uint32_t ch = 0;
+                if (m_extAudio->get(m_plugin, p, true, &pi)) {
+                    ch = std::min<uint32_t>(pi.channel_count, 64u);
+                    if (!foundMainIn && (pi.flags & CLAP_AUDIO_PORT_IS_MAIN)) {
+                        m_mainInPort = p;
+                        foundMainIn = true;
+                    }
+                }
+                m_inPortChns.push_back(ch);
             }
-            if (outC > 0) {
+            bool foundMainOut = false;
+            for (uint32_t p = 0; p < outC; ++p) {
                 clap_audio_port_info_t pi{};
-                if (m_extAudio->get(m_plugin, 0, false, &pi)) m_numOutChn = std::clamp<int>(pi.channel_count, 1, 2);
+                uint32_t ch = 0;
+                if (m_extAudio->get(m_plugin, p, false, &pi)) {
+                    ch = std::min<uint32_t>(pi.channel_count, 64u);
+                    if (!foundMainOut && (pi.flags & CLAP_AUDIO_PORT_IS_MAIN)) {
+                        m_mainOutPort = p;
+                        foundMainOut = true;
+                    }
+                }
+                m_outPortChns.push_back(ch);
             }
+        } else {
+            if (!m_isInstrument) m_inPortChns.push_back(2);
+            m_outPortChns.push_back(2);
         }
+
+        m_numInChn = (m_mainInPort < m_inPortChns.size())
+            ? std::clamp<int>(static_cast<int>(m_inPortChns[m_mainInPort]), 0, 2)
+            : 0;
+        m_numOutChn = (m_mainOutPort < m_outPortChns.size())
+            ? std::clamp<int>(static_cast<int>(m_outPortChns[m_mainOutPort]), 0, 2)
+            : 0;
+
+        size_t totalInCh = 0;
+        for (uint32_t c : m_inPortChns) totalInCh += c;
+        size_t totalOutCh = 0;
+        for (uint32_t c : m_outPortChns) totalOutCh += c;
+        m_inClapBufs.resize(m_inPortChns.size());
+        m_outClapBufs.resize(m_outPortChns.size());
+        m_inChanPtrs.resize(totalInCh, nullptr);
+        m_outChanPtrs.resize(totalOutCh, nullptr);
+        m_scratchIn.assign(MIXBUFFERSIZE, 0.0f);
+        m_scratchOut.assign(MIXBUFFERSIZE, 0.0f);
+
         if (m_plugin->get_extension) {
             auto* extNotePorts = static_cast<const clap_plugin_note_ports_t*>(
                 m_plugin->get_extension(m_plugin, CLAP_EXT_NOTE_PORTS));
@@ -1103,8 +1215,14 @@ private:
                 }
             }
         }
+        m_hasGui = (m_extGui && m_extGui->is_api_supported &&
+                    m_extGui->is_api_supported(m_plugin, CLAP_WINDOW_API_X11, false));
         RefreshParamMetadata();
         Resume();
+        if (!m_activated) {
+            outError = "CLAP plugin->activate() failed for " + m_id;
+            return false;
+        }
         return true;
     }
 
@@ -1113,7 +1231,7 @@ private:
         m_paramMeta.clear();
         m_paramPendingCount.store(0, std::memory_order_release);
         if (!m_extParams || !m_extParams->count || !m_extParams->get_info || !m_plugin) return;
-        uint32_t cnt = m_extParams->count(m_plugin);
+        uint32_t cnt = std::min<uint32_t>(m_extParams->count(m_plugin), 8192u);
         m_paramMeta.reserve(cnt);
         for (uint32_t i = 0; i < cnt; ++i) {
             clap_param_info_t pi{};
@@ -1121,12 +1239,18 @@ private:
             if (pi.flags & CLAP_PARAM_IS_HIDDEN) continue;
             ClapParamMeta pm;
             pm.id = pi.id;
+            pm.cookie = pi.cookie;
             pm.name = pi.name[0] ? std::string(pi.name) : ("Param " + std::to_string(i));
-            pm.minVal = pi.min_value;
-            pm.maxVal = pi.max_value;
-            pm.defaultVal = pi.default_value;
-            pm.cachedPlain = pi.default_value;
-            if (m_extParams->get_value) m_extParams->get_value(m_plugin, pi.id, &pm.cachedPlain);
+            pm.minVal = std::isfinite(pi.min_value) ? pi.min_value : 0.0;
+            pm.maxVal = std::isfinite(pi.max_value) ? pi.max_value : 1.0;
+            pm.defaultVal = std::isfinite(pi.default_value) ? pi.default_value : pm.minVal;
+            pm.cachedPlain = pm.defaultVal;
+            if (m_extParams->get_value) {
+                double got = pm.cachedPlain;
+                if (m_extParams->get_value(m_plugin, pi.id, &got) && std::isfinite(got)) {
+                    pm.cachedPlain = got;
+                }
+            }
             pm.isStepped = (pi.flags & CLAP_PARAM_IS_STEPPED) != 0;
             pm.isReadOnly = (pi.flags & CLAP_PARAM_IS_READONLY) != 0;
             m_paramMeta.push_back(std::move(pm));
@@ -1151,6 +1275,7 @@ private:
             u.param.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
             u.param.header.type = CLAP_EVENT_PARAM_VALUE;
             u.param.param_id = pm.paramId;
+            u.param.cookie = pm.cookie;
             u.param.note_id = -1;
             u.param.port_index = -1;
             u.param.channel = -1;
@@ -1185,6 +1310,18 @@ private:
     const clap_plugin_audio_ports_t* m_extAudio = nullptr;
     bool m_supportsClapNotes = true;
     bool m_supportsMidiNotes = false;
+    bool m_hasGui = false;
+
+    std::vector<uint32_t> m_inPortChns;
+    std::vector<uint32_t> m_outPortChns;
+    uint32_t m_mainInPort = 0;
+    uint32_t m_mainOutPort = 0;
+    std::vector<clap_audio_buffer_t> m_inClapBufs;
+    std::vector<clap_audio_buffer_t> m_outClapBufs;
+    std::vector<float*> m_inChanPtrs;
+    std::vector<float*> m_outChanPtrs;
+    std::vector<float> m_scratchIn;
+    std::vector<float> m_scratchOut;
 
     mutable std::mutex m_metaMutex;
     std::vector<ClapParamMeta> m_paramMeta;
@@ -1207,6 +1344,11 @@ private:
 // 6. Lightweight Pure-C++ LV2 Turtle (.ttl) Bundle Parser
 // ---------------------------------------------------------------------------
 
+std::string AsciiLower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
 struct TtlTokenizer {
     std::string src;
     size_t pos = 0;
@@ -1224,6 +1366,18 @@ struct TtlTokenizer {
         }
     }
 
+    void SkipLiteralSuffix() {
+        if (pos < src.size() && src[pos] == '@') {
+            while (pos < src.size() && !std::isspace(static_cast<unsigned char>(src[pos])) &&
+                   src[pos] != ';' && src[pos] != ',' && src[pos] != '.' && src[pos] != ']' && src[pos] != ')') {
+                ++pos;
+            }
+        } else if (pos + 1 < src.size() && src[pos] == '^' && src[pos + 1] == '^') {
+            pos += 2;
+            (void)Next();
+        }
+    }
+
     std::string Next() {
         SkipWsAndComments();
         if (pos >= src.size()) return {};
@@ -1234,19 +1388,29 @@ struct TtlTokenizer {
             if (pos < src.size()) ++pos;
             return src.substr(start, pos - start);
         }
-        if (c == '"') {
-            bool triple = (pos + 2 < src.size() && src[pos + 1] == '"' && src[pos + 2] == '"');
+        if (c == '"' || c == '\'') {
+            char q = c;
+            bool triple = (pos + 2 < src.size() && src[pos + 1] == q && src[pos + 2] == q);
             if (triple) {
                 pos += 3;
-                size_t start = pos;
-                while (pos + 2 < src.size() && !(src[pos] == '"' && src[pos + 1] == '"' && src[pos + 2] == '"')) ++pos;
-                std::string val = src.substr(start, pos - start);
+                std::string val = "\"";
+                while (pos + 2 < src.size() && !(src[pos] == q && src[pos + 1] == q && src[pos + 2] == q)) {
+                    if (src[pos] == '\\' && pos + 1 < src.size()) {
+                        ++pos;
+                        val.push_back(src[pos++]);
+                    } else {
+                        val.push_back(src[pos++]);
+                    }
+                }
                 if (pos + 2 < src.size()) pos += 3;
-                return "\"" + val + "\"";
+                else pos = src.size();
+                val.push_back('"');
+                SkipLiteralSuffix();
+                return val;
             }
             ++pos;
             std::string val = "\"";
-            while (pos < src.size() && src[pos] != '"') {
+            while (pos < src.size() && src[pos] != q) {
                 if (src[pos] == '\\' && pos + 1 < src.size()) {
                     ++pos;
                     val.push_back(src[pos++]);
@@ -1256,14 +1420,7 @@ struct TtlTokenizer {
             }
             if (pos < src.size()) ++pos;
             val.push_back('"');
-            // Skip optional language tag @en or datatype ^^xsd:...
-            if (pos < src.size() && src[pos] == '@') {
-                while (pos < src.size() && !std::isspace(static_cast<unsigned char>(src[pos])) &&
-                       src[pos] != ';' && src[pos] != ',' && src[pos] != '.' && src[pos] != ']') ++pos;
-            } else if (pos + 1 < src.size() && src[pos] == '^' && src[pos + 1] == '^') {
-                pos += 2;
-                Next();
-            }
+            SkipLiteralSuffix();
             return val;
         }
         if (c == '[' || c == ']' || c == '(' || c == ')' || c == ';' || c == ',') {
@@ -1271,7 +1428,7 @@ struct TtlTokenizer {
             return std::string(1, c);
         }
         if (c == '.' && (pos + 1 >= src.size() || std::isspace(static_cast<unsigned char>(src[pos + 1])) ||
-                         src[pos + 1] == '#' || src[pos + 1] == ']')) {
+                         src[pos + 1] == '#' || src[pos + 1] == ']' || src[pos + 1] == ')')) {
             ++pos;
             return ".";
         }
@@ -1279,11 +1436,11 @@ struct TtlTokenizer {
         while (pos < src.size()) {
             char ch = src[pos];
             if (std::isspace(static_cast<unsigned char>(ch)) || ch == ';' || ch == ',' ||
-                ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == '#' || ch == '<' || ch == '"') {
+                ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == '#' || ch == '<' || ch == '"' || ch == '\'') {
                 break;
             }
             if (ch == '.' && (pos + 1 >= src.size() || std::isspace(static_cast<unsigned char>(src[pos + 1])) ||
-                              src[pos + 1] == ';' || src[pos + 1] == ',' || src[pos + 1] == ']')) {
+                              src[pos + 1] == ';' || src[pos + 1] == ',' || src[pos + 1] == ']' || src[pos + 1] == ')')) {
                 break;
             }
             ++pos;
@@ -1298,9 +1455,29 @@ std::string Unquote(const std::string& tok) {
     return tok;
 }
 
-std::string ResolveTtlUri(const std::string& tok, const std::unordered_map<std::string, std::string>& prefixes) {
+std::string ResolveTtlUri(const std::string& tok,
+                          const std::unordered_map<std::string, std::string>& prefixes,
+                          const std::string& baseUri) {
     if (tok.empty()) return {};
-    if (tok.front() == '<' && tok.back() == '>') return tok.substr(1, tok.size() - 2);
+    if (tok.front() == '<' && tok.back() == '>') {
+        std::string inner = tok.substr(1, tok.size() - 2);
+        if (inner.find("://") != std::string::npos || inner.rfind("urn:", 0) == 0) {
+            return inner;
+        }
+        if (!baseUri.empty()) {
+            if (inner.empty()) return baseUri;
+            if (inner[0] == '#') {
+                auto hash = baseUri.find('#');
+                return (hash != std::string::npos ? baseUri.substr(0, hash) : baseUri) + inner;
+            }
+            if (inner[0] != '/') {
+                auto slash = baseUri.rfind('/');
+                if (slash != std::string::npos) return baseUri.substr(0, slash + 1) + inner;
+                return baseUri + inner;
+            }
+        }
+        return inner;
+    }
     auto col = tok.find(':');
     if (col != std::string::npos) {
         std::string pfx = tok.substr(0, col);
@@ -1308,6 +1485,18 @@ std::string ResolveTtlUri(const std::string& tok, const std::unordered_map<std::
         if (it != prefixes.end()) return it->second + tok.substr(col + 1);
     }
     return tok;
+}
+
+void SkipBalancedGroup(const std::vector<std::string>& toks, size_t& i,
+                       const char* openTok, const char* closeTok) {
+    if (i >= toks.size() || toks[i] != openTok) return;
+    int depth = 1;
+    ++i;
+    while (i < toks.size() && depth > 0) {
+        if (toks[i] == openTok) ++depth;
+        else if (toks[i] == closeTok) --depth;
+        ++i;
+    }
 }
 
 std::string ReadTextFileStr(const fs::path& p) {
@@ -1318,24 +1507,48 @@ std::string ReadTextFileStr(const fs::path& p) {
     return ss.str();
 }
 
-void ParsePortBlankNode(const std::vector<std::string>& toks, size_t& i,
+void MergeLv2Port(std::vector<Lv2PortDesc>& ports, Lv2PortDesc incoming) {
+    for (auto& existing : ports) {
+        if (existing.index == incoming.index) {
+            if (existing.kind == Lv2PortDesc::Unknown && incoming.kind != Lv2PortDesc::Unknown) existing.kind = incoming.kind;
+            if (existing.symbol.empty()) existing.symbol = std::move(incoming.symbol);
+            if (existing.name.empty()) existing.name = std::move(incoming.name);
+            if (existing.unit.empty()) existing.unit = std::move(incoming.unit);
+            if (existing.scalePoints.empty() && !incoming.scalePoints.empty()) existing.scalePoints = std::move(incoming.scalePoints);
+            existing.isToggle = existing.isToggle || incoming.isToggle;
+            existing.isInteger = existing.isInteger || incoming.isInteger;
+            existing.isLogarithmic = existing.isLogarithmic || incoming.isLogarithmic;
+            existing.isEnumeration = existing.isEnumeration || incoming.isEnumeration;
+            return;
+        }
+    }
+    ports.push_back(std::move(incoming));
+}
+
+bool ParsePortBlankNode(const std::vector<std::string>& toks, size_t& i,
                         const std::unordered_map<std::string, std::string>& pfx,
+                        const std::string& baseUri,
                         Lv2PortDesc& port) {
     // Assumes toks[i] == "["
     ++i;
     bool isInput = false, isOutput = false;
-    bool isAudio = false, isControl = false, isAtom = false;
+    bool isAudio = false, isControl = false, isAtom = false, isCv = false;
+    bool hasIndex = false;
     std::string curPred;
     while (i < toks.size() && toks[i] != "]") {
         const std::string& t = toks[i];
         if (t == ";") { curPred.clear(); ++i; continue; }
         if (t == ",") { ++i; continue; }
         if (curPred.empty()) {
-            curPred = (t == "a") ? "rdf:type" : ResolveTtlUri(t, pfx);
+            curPred = (t == "a") ? "rdf:type" : ResolveTtlUri(t, pfx, baseUri);
             ++i;
             continue;
         }
         // Object token
+        if (t == "(") {
+            SkipBalancedGroup(toks, i, "(", ")");
+            continue;
+        }
         if (t == "[") {
             // Nested blank node: e.g. lv2:scalePoint [ rdfs:label "..."; rdf:value 1.0 ]
             bool isScale = (curPred.find("scalePoint") != std::string::npos);
@@ -1346,11 +1559,12 @@ void ParsePortBlankNode(const std::vector<std::string>& toks, size_t& i,
             while (i < toks.size() && depth > 0) {
                 if (toks[i] == "[") { ++depth; ++i; continue; }
                 if (toks[i] == "]") { --depth; ++i; continue; }
+                if (toks[i] == "(") { SkipBalancedGroup(toks, i, "(", ")"); continue; }
                 if (depth == 1) {
                     if (toks[i] == ";") { subPred.clear(); ++i; continue; }
                     if (toks[i] == ",") { ++i; continue; }
                     if (subPred.empty()) {
-                        subPred = ResolveTtlUri(toks[i], pfx);
+                        subPred = ResolveTtlUri(toks[i], pfx, baseUri);
                         ++i;
                         continue;
                     }
@@ -1365,15 +1579,17 @@ void ParsePortBlankNode(const std::vector<std::string>& toks, size_t& i,
             continue;
         }
 
-        std::string objResolved = ResolveTtlUri(t, pfx);
+        std::string objResolved = ResolveTtlUri(t, pfx, baseUri);
         if (curPred == "rdf:type" || curPred.find("#type") != std::string::npos) {
             if (objResolved.find("InputPort") != std::string::npos) isInput = true;
             else if (objResolved.find("OutputPort") != std::string::npos) isOutput = true;
             else if (objResolved.find("AudioPort") != std::string::npos) isAudio = true;
             else if (objResolved.find("ControlPort") != std::string::npos) isControl = true;
-            else if (objResolved.find("AtomPort") != std::string::npos) isAtom = true;
+            else if (objResolved.find("AtomPort") != std::string::npos || objResolved.find("EventPort") != std::string::npos) isAtom = true;
+            else if (objResolved.find("CVPort") != std::string::npos) isCv = true;
         } else if (curPred.find("#index") != std::string::npos) {
             port.index = static_cast<uint32_t>(std::strtoul(t.c_str(), nullptr, 10));
+            hasIndex = true;
         } else if (curPred.find("#symbol") != std::string::npos && curPred.find("units") == std::string::npos) {
             port.symbol = Unquote(t);
         } else if (curPred.find("#name") != std::string::npos) {
@@ -1403,6 +1619,9 @@ void ParsePortBlankNode(const std::vector<std::string>& toks, size_t& i,
     else if (isControl && isOutput) port.kind = Lv2PortDesc::ControlOut;
     else if (isAtom && isInput) port.kind = Lv2PortDesc::AtomIn;
     else if (isAtom && isOutput) port.kind = Lv2PortDesc::AtomOut;
+    else if (isCv && isInput) port.kind = Lv2PortDesc::CvIn;
+    else if (isCv && isOutput) port.kind = Lv2PortDesc::CvOut;
+    return hasIndex;
 }
 
 void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
@@ -1420,9 +1639,11 @@ void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
     }
 
     std::unordered_map<std::string, std::string> pfx;
+    std::string baseUri;
     size_t i = 0;
     while (i < toks.size()) {
-        if (toks[i] == "@prefix" && i + 3 < toks.size()) {
+        std::string low = AsciiLower(toks[i]);
+        if ((low == "@prefix" || low == "prefix") && i + 2 < toks.size()) {
             std::string name = toks[i + 1];
             if (!name.empty() && name.back() == ':') name.pop_back();
             pfx[name] = Unquote(toks[i + 2]);
@@ -1430,31 +1651,53 @@ void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
             if (i < toks.size() && toks[i] == ".") ++i;
             continue;
         }
-        if (toks[i] == "@base" && i + 2 < toks.size()) {
+        if ((low == "@base" || low == "base") && i + 1 < toks.size()) {
+            baseUri = Unquote(toks[i + 1]);
             i += 2;
+            if (i < toks.size() && toks[i] == ".") ++i;
+            continue;
+        }
+        if (toks[i] == ".") {
+            ++i;
+            continue;
+        }
+        // Top-level blank node or list subject: skip its full statement cleanly until '.'
+        if (toks[i] == "[" || toks[i] == "(") {
+            if (toks[i] == "[") SkipBalancedGroup(toks, i, "[", "]");
+            else SkipBalancedGroup(toks, i, "(", ")");
+            while (i < toks.size() && toks[i] != ".") {
+                if (toks[i] == "[") SkipBalancedGroup(toks, i, "[", "]");
+                else if (toks[i] == "(") SkipBalancedGroup(toks, i, "(", ")");
+                else ++i;
+            }
             if (i < toks.size() && toks[i] == ".") ++i;
             continue;
         }
 
         // Subject
-        std::string subj = ResolveTtlUri(toks[i++], pfx);
+        std::string subj = ResolveTtlUri(toks[i++], pfx, baseUri);
         std::string curPred;
         while (i < toks.size() && toks[i] != ".") {
             if (toks[i] == ";") { curPred.clear(); ++i; continue; }
             if (toks[i] == ",") { ++i; continue; }
             if (curPred.empty()) {
-                curPred = (toks[i] == "a") ? "rdf:type" : ResolveTtlUri(toks[i], pfx);
+                curPred = (toks[i] == "a") ? "rdf:type" : ResolveTtlUri(toks[i], pfx, baseUri);
                 ++i;
+                continue;
+            }
+            if (toks[i] == "(") {
+                SkipBalancedGroup(toks, i, "(", ")");
                 continue;
             }
             if (toks[i] == "[") {
                 if (curPred.find("#port") != std::string::npos) {
                     Lv2PortDesc port;
-                    ParsePortBlankNode(toks, i, pfx, port);
-                    auto& pl = plugins[subj];
-                    pl.uri = subj;
-                    pl.bundleDir = bundleDir;
-                    pl.ports.push_back(std::move(port));
+                    if (ParsePortBlankNode(toks, i, pfx, baseUri, port)) {
+                        auto& pl = plugins[subj];
+                        pl.uri = subj;
+                        pl.bundleDir = bundleDir;
+                        MergeLv2Port(pl.ports, std::move(port));
+                    }
                 } else {
                     // Check for maintainer [ foaf:name "..." ]
                     bool isMaint = (curPred.find("maintainer") != std::string::npos);
@@ -1464,9 +1707,10 @@ void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
                     while (i < toks.size() && depth > 0) {
                         if (toks[i] == "[") { ++depth; ++i; continue; }
                         if (toks[i] == "]") { --depth; ++i; continue; }
+                        if (toks[i] == "(") { SkipBalancedGroup(toks, i, "(", ")"); continue; }
                         if (depth == 1 && isMaint) {
                             if (toks[i] == ";") { subPred.clear(); ++i; continue; }
-                            if (subPred.empty()) { subPred = ResolveTtlUri(toks[i], pfx); ++i; continue; }
+                            if (subPred.empty()) { subPred = ResolveTtlUri(toks[i], pfx, baseUri); ++i; continue; }
                             if (subPred.find("name") != std::string::npos) {
                                 plugins[subj].vendor = Unquote(toks[i]);
                             }
@@ -1478,7 +1722,7 @@ void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
             }
 
             std::string objTok = toks[i++];
-            std::string objUri = ResolveTtlUri(objTok, pfx);
+            std::string objUri = ResolveTtlUri(objTok, pfx, baseUri);
             if (curPred == "rdf:type" || curPred.find("#type") != std::string::npos) {
                 if (objUri.find("Plugin") != std::string::npos && subj.find("://") != std::string::npos) {
                     auto& pl = plugins[subj];
@@ -1491,15 +1735,27 @@ void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
                 }
             } else if (curPred.find("lv2core#binary") != std::string::npos || curPred.find(":binary") != std::string::npos) {
                 std::string rel = Unquote(objTok);
-                fs::path bin = fs::path(bundleDir) / rel;
+                if (rel.rfind("file://", 0) == 0) rel = rel.substr(7);
+                fs::path bin = (!rel.empty() && rel[0] == '/') ? fs::path(rel) : (fs::path(bundleDir) / rel);
                 auto& pl = plugins[subj];
                 pl.uri = subj;
                 pl.bundleDir = bundleDir;
                 pl.binaryPath = bin.string();
             } else if (curPred.find("seeAlso") != std::string::npos) {
                 std::string rel = Unquote(objTok);
-                fs::path nextTtl = fs::path(bundleDir) / rel;
-                if (fs::exists(nextTtl)) seeAlsoFiles.push_back(nextTtl);
+                if (rel.rfind("file://", 0) == 0) rel = rel.substr(7);
+                if (rel.find("://") == std::string::npos) {
+                    fs::path nextTtl = (!rel.empty() && rel[0] == '/') ? fs::path(rel) : (fs::path(bundleDir) / rel);
+                    std::error_code fsEc;
+                    if (fs::exists(nextTtl, fsEc)) seeAlsoFiles.push_back(nextTtl);
+                }
+            } else if (curPred.find("requiredFeature") != std::string::npos) {
+                if (subj.find("://") != std::string::npos && !objUri.empty()) {
+                    auto& reqs = plugins[subj].requiredFeatures;
+                    if (std::find(reqs.begin(), reqs.end(), objUri) == reqs.end()) {
+                        reqs.push_back(objUri);
+                    }
+                }
             } else if (curPred.find("doap") != std::string::npos && curPred.find("name") != std::string::npos) {
                 if (subj.find("://") != std::string::npos) {
                     plugins[subj].name = Unquote(objTok);
@@ -1535,9 +1791,20 @@ public:
             }
         }
         if (!chosen) chosen = &descs.front();
-        if (chosen->binaryPath.empty() || !fs::exists(chosen->binaryPath)) {
+        std::error_code fsEc;
+        if (chosen->binaryPath.empty() || !fs::exists(chosen->binaryPath, fsEc)) {
             outError = "LV2 binary missing for " + chosen->uri;
             return nullptr;
+        }
+        if (chosen->ports.empty()) {
+            outError = "LV2 metadata contains no usable port definitions for " + chosen->uri;
+            return nullptr;
+        }
+        for (const auto& feat : chosen->requiredFeatures) {
+            if (!IsSupportedLv2Feature(feat)) {
+                outError = "LV2 plugin requires unsupported host feature: " + feat;
+                return nullptr;
+            }
         }
 
         void* handle = dlopen(chosen->binaryPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
@@ -1553,7 +1820,7 @@ public:
         }
 
         const LV2_Descriptor* matchedDesc = nullptr;
-        for (uint32_t idx = 0; ; ++idx) {
+        for (uint32_t idx = 0; idx < 4096u; ++idx) {
             const LV2_Descriptor* d = fn(idx);
             if (!d) break;
             if (d->URI && chosen->uri == d->URI) {
@@ -1561,9 +1828,9 @@ public:
                 break;
             }
         }
-        if (!matchedDesc) {
+        if (!matchedDesc || !matchedDesc->instantiate || !matchedDesc->connect_port || !matchedDesc->run) {
             dlclose(handle);
-            outError = "LV2 URI not exported by binary: " + chosen->uri;
+            outError = "LV2 descriptor missing or incomplete in binary: " + chosen->uri;
             return nullptr;
         }
 
@@ -1614,6 +1881,7 @@ public:
         for (uint32_t i = 0; i < m_controlIndices.size(); ++i) {
             const auto& pd = m_meta.ports[m_controlIndices[i]];
             float cur = m_controlValues[i].load(std::memory_order_acquire);
+            if (!std::isfinite(cur)) cur = pd.defaultVal;
             PluginParamSnapshot ps;
             ps.index = i;
             ps.id = pd.index;
@@ -1672,6 +1940,7 @@ public:
             InstantiateHandle(sr, err);
         }
         if (m_handle && !m_activated) {
+            ResetAtomBuffers();
             if (m_desc->activate) m_desc->activate(m_handle);
             m_activated = true;
         }
@@ -1690,6 +1959,7 @@ public:
 
     void Process(float* pOutL, float* pOutR, uint32 numFrames) override {
         if (!m_handle || !m_desc || !m_desc->run || !m_mixBuffer.Ok() || numFrames == 0) return;
+        numFrames = std::min<uint32>(numFrames, MIXBUFFERSIZE);
         if (!m_activated) Resume();
         if (!m_handle) return;
 
@@ -1700,21 +1970,18 @@ public:
             }
         }
 
-        // Fill Atom Sequence MIDI input buffer
-        if (m_hasAtomIn) {
-            auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(m_atomInBuf.data());
-            seq->atom.type = m_uridAtomSequence;
-            seq->atom.size = sizeof(LV2_Atom_Sequence_Body);
-            seq->body.unit = 0;
-            seq->body.pad = 0;
-
+        // Reset all Atom input/output buffers and write incoming MIDI events into primary AtomIn
+        ResetAtomBuffers();
+        if (!m_atomInBufs.empty()) {
+            auto& buf = m_atomInBufs[0];
+            auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(buf.data());
             size_t writeOff = sizeof(LV2_Atom_Sequence);
             RawMidiMsg mm;
             while (m_midiQueue.Pop(mm)) {
                 size_t evSize = sizeof(LV2_Atom_Event) + mm.size;
                 size_t padded = (evSize + 7) & ~size_t(7);
-                if (writeOff + padded > m_atomInBuf.size()) break;
-                auto* ev = reinterpret_cast<LV2_Atom_Event*>(m_atomInBuf.data() + writeOff);
+                if (writeOff + padded > buf.size()) break;
+                auto* ev = reinterpret_cast<LV2_Atom_Event*>(buf.data() + writeOff);
                 ev->time.frames = 0;
                 ev->body.size = mm.size;
                 ev->body.type = m_uridMidiEvent;
@@ -1723,12 +1990,8 @@ public:
                 seq->atom.size = static_cast<uint32_t>(writeOff - sizeof(LV2_Atom));
             }
         }
-        if (m_hasAtomOut) {
-            auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(m_atomOutBuf.data());
-            seq->atom.type = m_uridAtomChunk;
-            seq->atom.size = static_cast<uint32_t>(m_atomOutBuf.size() - sizeof(LV2_Atom));
-        }
 
+        std::memset(m_dummyAudioIn.data(), 0, numFrames * sizeof(float));
         float* outL = m_mixBuffer.GetOutputBuffer(0);
         float* outR = m_mixBuffer.GetOutputBuffer(1);
         std::memset(outL, 0, numFrames * sizeof(float));
@@ -1739,7 +2002,10 @@ public:
         // Reflect control outputs back to atomics
         for (size_t i = 0; i < m_controlStorage.size(); ++i) {
             if (m_meta.ports[m_controlIndices[i]].kind == Lv2PortDesc::ControlOut) {
-                m_controlValues[i].store(m_controlStorage[i], std::memory_order_release);
+                float v = m_controlStorage[i];
+                if (std::isfinite(v)) {
+                    m_controlValues[i].store(v, std::memory_order_release);
+                }
             }
         }
 
@@ -1820,6 +2086,9 @@ private:
         return std::clamp(v, pd.minVal, pd.maxVal);
     }
 
+    static int NoOpLv2LogPrintf(LV2_Log_Handle, LV2_URID, const char*, ...) { return 0; }
+    static int NoOpLv2LogVprintf(LV2_Log_Handle, LV2_URID, const char*, va_list) { return 0; }
+
     LV2_URID MapUrid(const char* uri) {
         if (!uri) return 0;
         std::lock_guard<std::mutex> lk(m_uridMutex);
@@ -1837,6 +2106,21 @@ private:
         return m_idToUri[urid - 1].c_str();
     }
 
+    void ResetAtomBuffers() {
+        for (auto& buf : m_atomInBufs) {
+            auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(buf.data());
+            seq->atom.type = m_uridAtomSequence;
+            seq->atom.size = sizeof(LV2_Atom_Sequence_Body);
+            seq->body.unit = 0;
+            seq->body.pad = 0;
+        }
+        for (auto& buf : m_atomOutBufs) {
+            auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(buf.data());
+            seq->atom.type = m_uridAtomChunk;
+            seq->atom.size = static_cast<uint32_t>(buf.size() - sizeof(LV2_Atom));
+        }
+    }
+
     Lv2MixPlugin(OpenMPT::VSTPluginLib& factory, OpenMPT::CSoundFile& sndFile,
                  OpenMPT::SNDMIXPLUGIN& mixStruct, void* dlHandle,
                  const LV2_Descriptor* desc, Lv2PluginDesc meta,
@@ -1846,32 +2130,45 @@ private:
         , m_dlHandle(dlHandle)
         , m_desc(desc)
         , m_meta(std::move(meta))
-        , m_atomInBuf(8192, 0)
-        , m_atomOutBuf(8192, 0)
         , m_dummyAudioIn(MIXBUFFERSIZE, 0.0f)
-        , m_dummyAudioOut(MIXBUFFERSIZE, 0.0f) {}
+        , m_dummyAudioOut(MIXBUFFERSIZE, 0.0f)
+        , m_dummyPortBuf(std::max<size_t>(MIXBUFFERSIZE * sizeof(float), 8192), 0) {}
 
     bool InitLv2(std::string& outError) {
         std::sort(m_meta.ports.begin(), m_meta.ports.end(),
                   [](const Lv2PortDesc& a, const Lv2PortDesc& b) { return a.index < b.index; });
+        m_meta.ports.erase(
+            std::unique(m_meta.ports.begin(), m_meta.ports.end(),
+                        [](const Lv2PortDesc& a, const Lv2PortDesc& b) { return a.index == b.index; }),
+            m_meta.ports.end()
+        );
+        if (m_meta.ports.empty()) {
+            outError = "LV2 plugin has no valid ports: " + m_meta.uri;
+            return false;
+        }
 
         int inAud = 0, outAud = 0;
+        size_t atomInCnt = 0, atomOutCnt = 0;
         for (size_t i = 0; i < m_meta.ports.size(); ++i) {
             const auto& p = m_meta.ports[i];
             if (p.kind == Lv2PortDesc::AudioIn) ++inAud;
             else if (p.kind == Lv2PortDesc::AudioOut) ++outAud;
             else if (p.kind == Lv2PortDesc::ControlIn || p.kind == Lv2PortDesc::ControlOut) {
                 m_controlIndices.push_back(i);
-            } else if (p.kind == Lv2PortDesc::AtomIn) m_hasAtomIn = true;
-            else if (p.kind == Lv2PortDesc::AtomOut) m_hasAtomOut = true;
+            } else if (p.kind == Lv2PortDesc::AtomIn) ++atomInCnt;
+            else if (p.kind == Lv2PortDesc::AtomOut) ++atomOutCnt;
         }
         m_numInChn = std::clamp(inAud, 0, 2);
-        m_numOutChn = std::clamp(outAud, 1, 2);
+        m_numOutChn = std::clamp(outAud, 0, 2);
+
+        m_atomInBufs.assign(atomInCnt, std::vector<uint8_t>(8192, 0));
+        m_atomOutBufs.assign(atomOutCnt, std::vector<uint8_t>(8192, 0));
 
         m_controlStorage.resize(m_controlIndices.size(), 0.0f);
         m_controlValues = std::make_unique<std::atomic<float>[]>(m_controlIndices.size());
         for (size_t i = 0; i < m_controlIndices.size(); ++i) {
             float def = m_meta.ports[m_controlIndices[i]].defaultVal;
+            if (!std::isfinite(def)) def = 0.0f;
             m_controlStorage[i] = def;
             m_controlValues[i].store(def, std::memory_order_relaxed);
         }
@@ -1884,6 +2181,9 @@ private:
         m_uridUnmapFeatData.unmap = [](LV2_URID_Unmap_Handle h, LV2_URID id) -> const char* {
             return static_cast<Lv2MixPlugin*>(h)->UnmapUrid(id);
         };
+        m_logFeatData.handle = this;
+        m_logFeatData.printf = &Lv2MixPlugin::NoOpLv2LogPrintf;
+        m_logFeatData.vprintf = &Lv2MixPlugin::NoOpLv2LogVprintf;
 
         m_uridAtomSequence = MapUrid(lv2_uri::kAtomSequence);
         m_uridAtomChunk    = MapUrid(lv2_uri::kAtomChunk);
@@ -1901,15 +2201,21 @@ private:
         m_features[1] = {lv2_uri::kUridUnmap, &m_uridUnmapFeatData};
         m_features[2] = {lv2_uri::kOptions, m_options};
         m_features[3] = {lv2_uri::kBufSizeBound, nullptr};
+        m_features[4] = {lv2_uri::kLogLog, &m_logFeatData};
         m_featurePtrs[0] = &m_features[0];
         m_featurePtrs[1] = &m_features[1];
         m_featurePtrs[2] = &m_features[2];
         m_featurePtrs[3] = &m_features[3];
-        m_featurePtrs[4] = nullptr;
+        m_featurePtrs[4] = &m_features[4];
+        m_featurePtrs[5] = nullptr;
 
         double sr = static_cast<double>(std::max<uint32_t>(8000, m_SndFile.GetSampleRate()));
         if (!InstantiateHandle(sr, outError)) return false;
         Resume();
+        if (!m_activated) {
+            outError = "VST3 setupProcessing/setActive failed";
+            return false;
+        }
         return true;
     }
 
@@ -1922,9 +2228,16 @@ private:
             outError = "LV2 instantiate() returned null for " + m_meta.uri;
             return false;
         }
+        ResetAtomBuffers();
         int inIdx = 0, outIdx = 0;
         size_t ctrlCursor = 0;
+        size_t atomInCursor = 0, atomOutCursor = 0;
+        uint32_t expectedIdx = 0;
         for (const auto& p : m_meta.ports) {
+            // Ensure no gap port index is ever left unconnected (prevents NULL deref in run())
+            while (expectedIdx < p.index && expectedIdx < 4096u) {
+                m_desc->connect_port(m_handle, expectedIdx++, m_dummyPortBuf.data());
+            }
             if (p.kind == Lv2PortDesc::AudioIn) {
                 float* ptr = (inIdx < 2) ? m_mixBuffer.GetInputBuffer(inIdx) : m_dummyAudioIn.data();
                 m_desc->connect_port(m_handle, p.index, ptr);
@@ -1936,10 +2249,17 @@ private:
             } else if (p.kind == Lv2PortDesc::ControlIn || p.kind == Lv2PortDesc::ControlOut) {
                 m_desc->connect_port(m_handle, p.index, &m_controlStorage[ctrlCursor++]);
             } else if (p.kind == Lv2PortDesc::AtomIn) {
-                m_desc->connect_port(m_handle, p.index, m_atomInBuf.data());
+                m_desc->connect_port(m_handle, p.index, m_atomInBufs[atomInCursor++].data());
             } else if (p.kind == Lv2PortDesc::AtomOut) {
-                m_desc->connect_port(m_handle, p.index, m_atomOutBuf.data());
+                m_desc->connect_port(m_handle, p.index, m_atomOutBufs[atomOutCursor++].data());
+            } else if (p.kind == Lv2PortDesc::CvIn) {
+                m_desc->connect_port(m_handle, p.index, m_dummyAudioIn.data());
+            } else if (p.kind == Lv2PortDesc::CvOut) {
+                m_desc->connect_port(m_handle, p.index, m_dummyAudioOut.data());
+            } else {
+                m_desc->connect_port(m_handle, p.index, m_dummyPortBuf.data());
             }
+            expectedIdx = p.index + 1;
         }
         return true;
     }
@@ -1961,18 +2281,18 @@ private:
 
     LV2_URID_Map m_uridMapFeatData{};
     LV2_URID_Unmap m_uridUnmapFeatData{};
+    LV2_Log_Log m_logFeatData{};
     int32_t m_maxBlockLen = MIXBUFFERSIZE;
     int32_t m_minBlockLen = 1;
     LV2_Options_Option m_options[4]{};
-    LV2_Feature m_features[4]{};
-    const LV2_Feature* m_featurePtrs[5]{};
+    LV2_Feature m_features[5]{};
+    const LV2_Feature* m_featurePtrs[6]{};
 
-    bool m_hasAtomIn = false;
-    bool m_hasAtomOut = false;
-    alignas(8) std::vector<uint8_t> m_atomInBuf;
-    alignas(8) std::vector<uint8_t> m_atomOutBuf;
+    std::vector<std::vector<uint8_t>> m_atomInBufs;
+    std::vector<std::vector<uint8_t>> m_atomOutBufs;
     std::vector<float> m_dummyAudioIn;
     std::vector<float> m_dummyAudioOut;
+    alignas(16) std::vector<uint8_t> m_dummyPortBuf;
 
     bool m_activated = false;
     double m_sampleRate = 48000.0;
@@ -2330,7 +2650,7 @@ public:
         if (m_compConn) { m_compConn->release(); m_compConn = nullptr; }
         if (m_ctrlConn) { m_ctrlConn->release(); m_ctrlConn = nullptr; }
         if (m_controller && !m_singleComponent) {
-            m_controller->terminate();
+            if (m_controllerInitialized) m_controller->terminate();
             m_controller->release();
             m_controller = nullptr;
         } else if (m_controller) {
@@ -2339,7 +2659,7 @@ public:
         }
         if (m_processor) { m_processor->release(); m_processor = nullptr; }
         if (m_component) {
-            m_component->terminate();
+            if (m_componentInitialized) m_component->terminate();
             m_component->release();
             m_component = nullptr;
         }
@@ -2473,14 +2793,16 @@ public:
         out.reserve(m_params.size());
         for (uint32_t i = 0; i < m_params.size(); ++i) {
             const auto& pi = m_params[i];
-            double cur = std::clamp(m_controller->getParamNormalized(pi.id), 0.0, 1.0);
+            double rawCur = m_controller->getParamNormalized(pi.id);
+            double cur = std::isfinite(rawCur) ? std::clamp(rawCur, 0.0, 1.0) : 0.0;
+            double defNorm = std::isfinite(pi.defaultNormalizedValue) ? std::clamp(pi.defaultNormalizedValue, 0.0, 1.0) : 0.0;
             PluginParamSnapshot ps;
             ps.index = i;
             ps.id = pi.id;
             ps.name = Utf16ToUtf8(pi.title);
             ps.unit = Utf16ToUtf8(pi.units);
             ps.normalizedValue = static_cast<float>(cur);
-            ps.defaultNormalized = static_cast<float>(std::clamp(pi.defaultNormalizedValue, 0.0, 1.0));
+            ps.defaultNormalized = static_cast<float>(defNorm);
             ps.minPlain = 0.0;
             ps.maxPlain = 1.0;
             ps.stepCount = pi.stepCount;
@@ -2494,7 +2816,7 @@ public:
             }
             if (ps.displayValue.empty()) {
                 double plain = m_controller->normalizedParamToPlain(pi.id, cur);
-                ps.displayValue = FormatFloatClean(plain, ps.unit);
+                ps.displayValue = FormatFloatClean(std::isfinite(plain) ? plain : cur, ps.unit);
             }
             out.push_back(std::move(ps));
         }
@@ -2528,8 +2850,16 @@ public:
             setup.symbolicSampleSize = vst3::kSample32;
             setup.maxSamplesPerBlock = MIXBUFFERSIZE;
             setup.sampleRate = sr;
-            m_processor->setupProcessing(setup);
-            m_component->setActive(1);
+            vst3::TResult srRes = m_processor->setupProcessing(setup);
+            if (srRes != vst3::kResultOk && srRes != vst3::kNotImplemented) {
+                m_isResumed = false;
+                return;
+            }
+            vst3::TResult actRes = m_component->setActive(1);
+            if (actRes != vst3::kResultOk && actRes != vst3::kNotImplemented) {
+                m_isResumed = false;
+                return;
+            }
             m_processor->setProcessing(1);
             m_activated = true;
         }
@@ -2550,7 +2880,9 @@ public:
 
     void Process(float* pOutL, float* pOutR, uint32 numFrames) override {
         if (!m_processor || !m_mixBuffer.Ok() || numFrames == 0) return;
+        numFrames = std::min<uint32>(numFrames, MIXBUFFERSIZE);
         if (!m_activated) Resume();
+        if (!m_activated) return;
 
         m_inParamChanges.Clear();
         m_outParamChanges.Clear();
@@ -2590,18 +2922,10 @@ public:
             }
         }
 
-        float* inPtrs[2] = { m_mixBuffer.GetInputBuffer(0), m_mixBuffer.GetInputBuffer(1) };
         float* outPtrs[2] = { m_mixBuffer.GetOutputBuffer(0), m_mixBuffer.GetOutputBuffer(1) };
         std::memset(outPtrs[0], 0, numFrames * sizeof(float));
         std::memset(outPtrs[1], 0, numFrames * sizeof(float));
-
-        vst3::AudioBusBuffers inBus{};
-        inBus.numChannels = std::max(0, m_numInChn);
-        inBus.channelBuffers32 = inPtrs;
-
-        vst3::AudioBusBuffers outBus{};
-        outBus.numChannels = std::max(1, m_numOutChn);
-        outBus.channelBuffers32 = outPtrs;
+        PrepareProcessBusBuffers(numFrames);
 
         vst3::ProcessContext ctx{};
         ctx.state = vst3::ProcessContext::kTempoValid | vst3::ProcessContext::kTimeSigValid |
@@ -2616,10 +2940,10 @@ public:
         pd.processMode = vst3::kRealtime;
         pd.symbolicSampleSize = vst3::kSample32;
         pd.numSamples = static_cast<int32_t>(numFrames);
-        pd.numInputs = (m_numInChn > 0) ? 1 : 0;
-        pd.numOutputs = 1;
-        pd.inputs = (m_numInChn > 0) ? &inBus : nullptr;
-        pd.outputs = &outBus;
+        pd.numInputs = static_cast<int32_t>(m_inBusBufs.size());
+        pd.numOutputs = static_cast<int32_t>(m_outBusBufs.size());
+        pd.inputs = m_inBusBufs.empty() ? nullptr : m_inBusBufs.data();
+        pd.outputs = m_outBusBufs.empty() ? nullptr : m_outBusBufs.data();
         pd.inputParameterChanges = &m_inParamChanges;
         pd.outputParameterChanges = &m_outParamChanges;
         pd.inputEvents = &m_inEvents;
@@ -2641,10 +2965,15 @@ public:
     bool OpenNativeGui(const std::string& title) override {
         if (!m_controller || !m_hasGui) return false;
         if (IsNativeGuiOpen()) return true;
+        X11PluginWindow::EnsureNonFatalErrorHandler();
         vst3::IPlugView* view = m_controller->createView("editor");
-        if (!view) return false;
+        if (!view) {
+            m_hasGui = false;
+            return false;
+        }
         if (view->isPlatformTypeSupported(vst3::kPlatformTypeX11EmbedWindowID) != vst3::kResultOk) {
             view->release();
+            m_hasGui = false;
             return false;
         }
         vst3::ViewRect rc{0, 0, 640, 420};
@@ -2703,14 +3032,28 @@ protected:
                 }
             }
             if (m_inParamChanges.getParameterCount() > 0) {
+                PrepareProcessBusBuffers(0);
+                vst3::ProcessContext ctx{};
+                ctx.state = vst3::ProcessContext::kTempoValid | vst3::ProcessContext::kTimeSigValid;
+                ctx.sampleRate = m_sampleRate;
+                ctx.projectTimeSamples = m_samplePos;
+                ctx.tempo = m_SndFile.GetCurrentBPM();
+                ctx.timeSigNumerator = 4;
+                ctx.timeSigDenominator = 4;
+
                 vst3::ProcessData pd{};
                 pd.processMode = vst3::kRealtime;
                 pd.symbolicSampleSize = vst3::kSample32;
                 pd.numSamples = 0;
+                pd.numInputs = static_cast<int32_t>(m_inBusBufs.size());
+                pd.numOutputs = static_cast<int32_t>(m_outBusBufs.size());
+                pd.inputs = m_inBusBufs.empty() ? nullptr : m_inBusBufs.data();
+                pd.outputs = m_outBusBufs.empty() ? nullptr : m_outBusBufs.data();
                 pd.inputParameterChanges = &m_inParamChanges;
                 pd.outputParameterChanges = &m_outParamChanges;
                 pd.inputEvents = &m_inEvents;
                 pd.outputEvents = &m_outEvents;
+                pd.processContext = &ctx;
                 m_processor->process(pd);
             }
         }
@@ -2773,6 +3116,52 @@ private:
         std::memcpy(m_cid, cid, 16);
     }
 
+    static int32_t CountArrangementChannels(vst3::SpeakerArrangement arr) {
+        int32_t count = 0;
+        for (uint64_t m = arr; m != 0; m &= (m - 1)) ++count;
+        return count;
+    }
+
+    static vst3::SpeakerArrangement DefaultArrangementForChannels(int32_t ch) {
+        if (ch <= 0) return 0;
+        if (ch == 1) return vst3::kSpeakerL;
+        if (ch == 2) return vst3::kStereo;
+        if (ch >= 63) return ~0ULL;
+        return (1ULL << ch) - 1ULL;
+    }
+
+    void PrepareProcessBusBuffers(uint32 numFrames) {
+        float* inPtrs[2] = { m_mixBuffer.GetInputBuffer(0), m_mixBuffer.GetInputBuffer(1) };
+        float* outPtrs[2] = { m_mixBuffer.GetOutputBuffer(0), m_mixBuffer.GetOutputBuffer(1) };
+        if (numFrames > 0 && !m_scratchIn.empty()) {
+            std::memset(m_scratchIn.data(), 0, numFrames * sizeof(float));
+        }
+
+        size_t inOff = 0;
+        for (size_t b = 0; b < m_inBusChns.size(); ++b) {
+            int32_t chCnt = m_inBusChns[b];
+            for (int32_t c = 0; c < chCnt; ++c) {
+                m_inChanPtrs[inOff + static_cast<size_t>(c)] = (b == 0 && c < 2) ? inPtrs[c] : m_scratchIn.data();
+            }
+            m_inBusBufs[b].numChannels = chCnt;
+            m_inBusBufs[b].silenceFlags = (b == 0) ? 0ULL : ~0ULL;
+            m_inBusBufs[b].channelBuffers32 = (chCnt > 0) ? &m_inChanPtrs[inOff] : nullptr;
+            inOff += static_cast<size_t>(chCnt);
+        }
+
+        size_t outOff = 0;
+        for (size_t b = 0; b < m_outBusChns.size(); ++b) {
+            int32_t chCnt = m_outBusChns[b];
+            for (int32_t c = 0; c < chCnt; ++c) {
+                m_outChanPtrs[outOff + static_cast<size_t>(c)] = (b == 0 && c < 2) ? outPtrs[c] : m_scratchOut.data();
+            }
+            m_outBusBufs[b].numChannels = chCnt;
+            m_outBusBufs[b].silenceFlags = 0;
+            m_outBusBufs[b].channelBuffers32 = (chCnt > 0) ? &m_outChanPtrs[outOff] : nullptr;
+            outOff += static_cast<size_t>(chCnt);
+        }
+    }
+
     bool InitVst3(std::string& outError) {
         vst3::IPluginFactory* factory = m_module ? m_module->factory : nullptr;
         if (!factory || factory->createInstance(m_cid, vst3::kIComponentIID.bytes,
@@ -2784,9 +3173,15 @@ private:
             outError = "VST3 IComponent::initialize failed";
             return false;
         }
+        m_componentInitialized = true;
+
         if (m_component->queryInterface(vst3::kIAudioProcessorIID.bytes,
                                         reinterpret_cast<void**>(&m_processor)) != vst3::kResultOk || !m_processor) {
             outError = "VST3 component does not implement IAudioProcessor";
+            return false;
+        }
+        if (m_processor->canProcessSampleSize(vst3::kSample32) == vst3::kResultFalse) {
+            outError = "VST3 plugin does not support 32-bit float processing";
             return false;
         }
 
@@ -2794,12 +3189,18 @@ private:
         if (m_component->queryInterface(vst3::kIEditControllerIID.bytes,
                                         reinterpret_cast<void**>(&m_controller)) == vst3::kResultOk && m_controller) {
             m_singleComponent = true;
+            m_controllerInitialized = true;
         } else {
             vst3::TUID ctrlCid{};
             if (m_component->getControllerClassId(ctrlCid) == vst3::kResultOk) {
                 if (factory->createInstance(ctrlCid, vst3::kIEditControllerIID.bytes,
                                               reinterpret_cast<void**>(&m_controller)) == vst3::kResultOk && m_controller) {
-                    m_controller->initialize(&m_hostApp);
+                    if (m_controller->initialize(&m_hostApp) == vst3::kResultOk) {
+                        m_controllerInitialized = true;
+                    } else {
+                        m_controller->release();
+                        m_controller = nullptr;
+                    }
                 }
             }
         }
@@ -2821,8 +3222,8 @@ private:
             }
 
             // Probe parameter catalog
-            int32_t pCnt = m_controller->getParameterCount();
-            m_params.reserve(std::max(0, pCnt));
+            int32_t pCnt = std::clamp<int32_t>(m_controller->getParameterCount(), 0, 8192);
+            m_params.reserve(static_cast<size_t>(pCnt));
             for (int32_t i = 0; i < pCnt; ++i) {
                 vst3::ParameterInfo pi{};
                 if (m_controller->getParameterInfo(i, pi) == vst3::kResultOk) {
@@ -2831,45 +3232,98 @@ private:
                 }
             }
 
-            // Probe native X11 view availability (without opening a window yet)
-            if (vst3::IPlugView* testV = m_controller->createView("editor")) {
-                m_hasGui = (testV->isPlatformTypeSupported(vst3::kPlatformTypeX11EmbedWindowID) == vst3::kResultOk);
-                testV->release();
-            }
+            // Do NOT eagerly invoke createView("editor") during plugin load:
+            // creating a GUI view before bus/audio setup (and mid-ImGui frame) crashes real
+            // JUCE/VSTGUI/X11/OpenGL plugins. Probe lazily on OpenNativeGui() instead.
+            m_hasGui = true;
         }
 
-        // Configure audio & event buses
-        int32_t inAudioBuses = m_component->getBusCount(vst3::kAudio, vst3::kInput);
-        int32_t outAudioBuses = m_component->getBusCount(vst3::kAudio, vst3::kOutput);
-        int32_t inEventBuses = m_component->getBusCount(vst3::kEvent, vst3::kInput);
+        // Configure ALL declared audio & event buses; explicitly deactivate auxiliary buses 1..N-1
+        // so kDefaultActive sidechain / multi-out buses never cause out-of-bounds reads in process().
+        int32_t inAudioBuses = std::clamp<int32_t>(m_component->getBusCount(vst3::kAudio, vst3::kInput), 0, 64);
+        int32_t outAudioBuses = std::clamp<int32_t>(m_component->getBusCount(vst3::kAudio, vst3::kOutput), 0, 64);
+        int32_t inEventBuses = std::clamp<int32_t>(m_component->getBusCount(vst3::kEvent, vst3::kInput), 0, 64);
+        int32_t outEventBuses = std::clamp<int32_t>(m_component->getBusCount(vst3::kEvent, vst3::kOutput), 0, 64);
 
-        m_numInChn = 0;
-        if (inAudioBuses > 0) {
+        std::vector<vst3::SpeakerArrangement> inArrs(static_cast<size_t>(inAudioBuses), 0);
+        std::vector<vst3::SpeakerArrangement> outArrs(static_cast<size_t>(outAudioBuses), 0);
+
+        m_inBusChns.assign(static_cast<size_t>(inAudioBuses), 0);
+        for (int32_t b = 0; b < inAudioBuses; ++b) {
             vst3::BusInfo bi{};
-            if (m_component->getBusInfo(vst3::kAudio, vst3::kInput, 0, bi) == vst3::kResultOk) {
-                m_numInChn = std::clamp(bi.channelCount, 1, 2);
-            } else {
-                m_numInChn = 2;
+            int32_t ch = (b == 0) ? 2 : 0;
+            if (m_component->getBusInfo(vst3::kAudio, vst3::kInput, b, bi) == vst3::kResultOk) {
+                ch = std::clamp<int32_t>(bi.channelCount, 0, 64);
             }
-            m_component->activateBus(vst3::kAudio, vst3::kInput, 0, 1);
-        }
-        m_numOutChn = 2;
-        if (outAudioBuses > 0) {
-            vst3::BusInfo bi{};
-            if (m_component->getBusInfo(vst3::kAudio, vst3::kOutput, 0, bi) == vst3::kResultOk) {
-                m_numOutChn = std::clamp(bi.channelCount, 1, 2);
-            }
-            m_component->activateBus(vst3::kAudio, vst3::kOutput, 0, 1);
-        }
-        if (inEventBuses > 0) {
-            m_component->activateBus(vst3::kEvent, vst3::kInput, 0, 1);
+            m_inBusChns[static_cast<size_t>(b)] = ch;
+            inArrs[static_cast<size_t>(b)] = DefaultArrangementForChannels(ch > 0 ? (b == 0 ? std::min(ch, 2) : ch) : 0);
+            m_component->activateBus(vst3::kAudio, vst3::kInput, b, (b == 0) ? 1 : 0);
         }
 
-        vst3::SpeakerArrangement inArr = vst3::kStereo;
-        vst3::SpeakerArrangement outArr = vst3::kStereo;
-        m_processor->setBusArrangements(m_numInChn > 0 ? &inArr : nullptr, m_numInChn > 0 ? 1 : 0, &outArr, 1);
+        m_outBusChns.assign(static_cast<size_t>(outAudioBuses), 0);
+        for (int32_t b = 0; b < outAudioBuses; ++b) {
+            vst3::BusInfo bi{};
+            int32_t ch = (b == 0) ? 2 : 0;
+            if (m_component->getBusInfo(vst3::kAudio, vst3::kOutput, b, bi) == vst3::kResultOk) {
+                ch = std::clamp<int32_t>(bi.channelCount, 0, 64);
+            }
+            m_outBusChns[static_cast<size_t>(b)] = ch;
+            outArrs[static_cast<size_t>(b)] = DefaultArrangementForChannels(ch > 0 ? (b == 0 ? std::min(ch, 2) : ch) : 0);
+            m_component->activateBus(vst3::kAudio, vst3::kOutput, b, (b == 0) ? 1 : 0);
+        }
+
+        for (int32_t b = 0; b < inEventBuses; ++b) {
+            m_component->activateBus(vst3::kEvent, vst3::kInput, b, (b == 0) ? 1 : 0);
+        }
+        for (int32_t b = 0; b < outEventBuses; ++b) {
+            m_component->activateBus(vst3::kEvent, vst3::kOutput, b, 0);
+        }
+
+        m_processor->setBusArrangements(
+            inArrs.empty() ? nullptr : inArrs.data(), static_cast<int32_t>(inArrs.size()),
+            outArrs.empty() ? nullptr : outArrs.data(), static_cast<int32_t>(outArrs.size())
+        );
+
+        // Re-query final bus channel counts after setBusArrangements so buffer arrays match actual plugin layout
+        size_t totalInCh = 0;
+        for (int32_t b = 0; b < inAudioBuses; ++b) {
+            vst3::SpeakerArrangement arr = 0;
+            vst3::BusInfo bi{};
+            if (m_processor->getBusArrangement(vst3::kInput, b, arr) == vst3::kResultOk && arr != 0) {
+                m_inBusChns[static_cast<size_t>(b)] = std::clamp<int32_t>(CountArrangementChannels(arr), 0, 64);
+            } else if (m_component->getBusInfo(vst3::kAudio, vst3::kInput, b, bi) == vst3::kResultOk) {
+                m_inBusChns[static_cast<size_t>(b)] = std::clamp<int32_t>(bi.channelCount, 0, 64);
+            }
+            totalInCh += static_cast<size_t>(m_inBusChns[static_cast<size_t>(b)]);
+        }
+        size_t totalOutCh = 0;
+        for (int32_t b = 0; b < outAudioBuses; ++b) {
+            vst3::SpeakerArrangement arr = 0;
+            vst3::BusInfo bi{};
+            if (m_processor->getBusArrangement(vst3::kOutput, b, arr) == vst3::kResultOk && arr != 0) {
+                m_outBusChns[static_cast<size_t>(b)] = std::clamp<int32_t>(CountArrangementChannels(arr), 0, 64);
+            } else if (m_component->getBusInfo(vst3::kAudio, vst3::kOutput, b, bi) == vst3::kResultOk) {
+                m_outBusChns[static_cast<size_t>(b)] = std::clamp<int32_t>(bi.channelCount, 0, 64);
+            }
+            totalOutCh += static_cast<size_t>(m_outBusChns[static_cast<size_t>(b)]);
+        }
+
+        m_numInChn = !m_inBusChns.empty() ? std::clamp(m_inBusChns[0], 0, 2) : 0;
+        m_numOutChn = !m_outBusChns.empty() ? std::clamp(m_outBusChns[0], 0, 2) : 0;
+
+        m_inBusBufs.resize(m_inBusChns.size());
+        m_outBusBufs.resize(m_outBusChns.size());
+        m_inChanPtrs.resize(totalInCh, nullptr);
+        m_outChanPtrs.resize(totalOutCh, nullptr);
+        m_scratchIn.assign(MIXBUFFERSIZE, 0.0f);
+        m_scratchOut.assign(MIXBUFFERSIZE, 0.0f);
+        PrepareProcessBusBuffers(0);
 
         Resume();
+        if (!m_activated) {
+            outError = "VST3 setupProcessing/setActive failed";
+            return false;
+        }
         return true;
     }
 
@@ -2881,9 +3335,20 @@ private:
     vst3::IConnectionPoint* m_ctrlConn = nullptr;
     vst3::IPlugView* m_plugView = nullptr;
     Vst3HostApp m_hostApp;
+    bool m_componentInitialized = false;
+    bool m_controllerInitialized = false;
     bool m_singleComponent = false;
     bool m_hasGui = false;
     char m_cid[16] = {};
+
+    std::vector<int32_t> m_inBusChns;
+    std::vector<int32_t> m_outBusChns;
+    std::vector<vst3::AudioBusBuffers> m_inBusBufs;
+    std::vector<vst3::AudioBusBuffers> m_outBusBufs;
+    std::vector<float*> m_inChanPtrs;
+    std::vector<float*> m_outChanPtrs;
+    std::vector<float> m_scratchIn;
+    std::vector<float> m_scratchOut;
 
     std::vector<vst3::ParameterInfo> m_params;
     Vst3ParamChanges m_inParamChanges;
@@ -3195,6 +3660,25 @@ bool DecodeNativeStateEnvelope(const std::vector<std::byte>& data, NativeStateEn
     return true;
 }
 
+bool IsSupportedLv2Feature(const std::string& uri) {
+    return uri == lv2_uri::kUridMap ||
+           uri == lv2_uri::kUridUnmap ||
+           uri == lv2_uri::kOptions ||
+           uri == lv2_uri::kLogLog ||
+           uri == lv2_uri::kBufSizeBound ||
+           uri == lv2_uri::kHardRtCapable ||
+           uri == lv2_uri::kInPlaceBroken ||
+           uri == lv2_uri::kIsLive;
+}
+
+void InitX11HostSafety() {
+    X11PluginWindow::InitThreadSafety();
+}
+
+void InstallNonFatalX11ErrorHandler() {
+    X11PluginWindow::EnsureNonFatalErrorHandler();
+}
+
 std::vector<Lv2PluginDesc> ParseLv2Bundle(const std::string& bundleDir) {
     std::vector<Lv2PluginDesc> out;
     fs::path bdir(bundleDir);
@@ -3276,42 +3760,46 @@ bool InstantiateNativePlugin(const PluginInfo& info, OpenMPT::SNDMIXPLUGIN& mixP
 }
 
 bool CreateNativeMixPluginFromSlot(OpenMPT::SNDMIXPLUGIN& mixPlugin, OpenMPT::CSoundFile& sndFile) {
-    int32_t id1 = mixPlugin.Info.dwPluginId1;
-    if (id1 != kClapMagic && id1 != kLv2Magic && id1 != kVst3Magic) {
-        return false;
-    }
+    try {
+        int32_t id1 = mixPlugin.Info.dwPluginId1;
+        if (id1 != kClapMagic && id1 != kLv2Magic && id1 != kVst3Magic) {
+            return false;
+        }
 
-    PluginInfo::Format fmt = (id1 == kClapMagic) ? PluginInfo::CLAP
-                           : (id1 == kLv2Magic ? PluginInfo::LV2 : PluginInfo::VST3);
+        PluginInfo::Format fmt = (id1 == kClapMagic) ? PluginInfo::CLAP
+                               : (id1 == kLv2Magic ? PluginInfo::LV2 : PluginInfo::VST3);
 
-    PluginInfo info;
-    info.format = fmt;
+        PluginInfo info;
+        info.format = fmt;
 
-    NativeStateEnvelope env;
-    bool hasEnv = DecodeNativeStateEnvelope(mixPlugin.pluginData, env);
-    if (hasEnv) {
-        info.format = env.format;
-        info.path = env.path;
-        info.id = env.id;
-    } else {
-        info.id = OpenMPT::mpt::ToCharset(OpenMPT::mpt::Charset::UTF8, mixPlugin.GetLibraryName());
-    }
+        NativeStateEnvelope env;
+        bool hasEnv = DecodeNativeStateEnvelope(mixPlugin.pluginData, env);
+        if (hasEnv) {
+            info.format = env.format;
+            info.path = env.path;
+            info.id = env.id;
+        } else {
+            info.id = OpenMPT::mpt::ToCharset(OpenMPT::mpt::Charset::UTF8, mixPlugin.GetLibraryName());
+        }
 
-    std::error_code ec;
-    if (info.path.empty() || !fs::exists(info.path, ec)) {
-        if (auto* host = PluginHost::GlobalInstance()) {
-            PluginInfo resolved;
-            if (host->FindPluginByIdOrPath(info.format, info.id, info.path, resolved)) {
-                info = resolved;
+        std::error_code ec;
+        if (info.path.empty() || !fs::exists(info.path, ec)) {
+            if (auto* host = PluginHost::GlobalInstance()) {
+                PluginInfo resolved;
+                if (host->FindPluginByIdOrPath(info.format, info.id, info.path, resolved)) {
+                    info = resolved;
+                }
             }
         }
-    }
-    if (info.path.empty() || !fs::exists(info.path, ec)) {
+        if (info.path.empty() || !fs::exists(info.path, ec)) {
+            return false;
+        }
+
+        std::string err;
+        return InstantiateNativePlugin(info, mixPlugin, sndFile, err, true);
+    } catch (...) {
         return false;
     }
-
-    std::string err;
-    return InstantiateNativePlugin(info, mixPlugin, sndFile, err, true);
 }
 
 INativeMixPlugin* AsNativeMixPlugin(OpenMPT::IMixPlugin* plug) {
