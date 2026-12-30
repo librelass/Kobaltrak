@@ -591,6 +591,7 @@ void KobaltrakUI::DrawMainToolbar(const PlaybackSnapshot& snap) {
 
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "Oct");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Base keyboard octave for note entry in Pattern Editor");
         ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("-##octm")) m_patState.baseOctave = std::max(0, m_patState.baseOctave - 1);
         ImGui::SameLine(0, 3);
@@ -600,12 +601,15 @@ void KobaltrakUI::DrawMainToolbar(const PlaybackSnapshot& snap) {
 
         ImGui::SameLine(0, 12);
         ImGui::TextColored(theme::Hex(theme::HEX_BLUE), "BPM %06.2f", snap.currentBpm);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Current playback tempo in Beats Per Minute");
         ImGui::SameLine(0, 10);
         ImGui::TextColored(theme::Hex(theme::HEX_COL_INST), "SPD %02d", snap.currentSpeed);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Speed: ticks per pattern row (lower = faster rows)");
         ImGui::SameLine(0, 10);
         ImGui::TextColored(theme::Hex(theme::HEX_TEXT), "ORD %02d/%02d  PAT %02d  ROW %03d",
                            snap.currentOrder, std::max(0, snap.numOrders - 1),
                            snap.currentPattern, snap.currentRow);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Playback position: Order / Total Orders, Pattern number, and Row");
 
         ImGui::SameLine(0, 10);
         int elM = static_cast<int>(snap.elapsedSeconds) / 60;
@@ -855,6 +859,7 @@ void KobaltrakUI::DrawGeneralTab(const PlaybackSnapshot& snap) {
         ImGui::SameLine(0, 12);
         int spd = gv.defaultSpeed;
         ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "Speed:");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ticks per pattern row (default 6; lower = faster playback)");
         ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("-##spdm")) m_doc.SetDefaultSpeed(spd - 1);
         ImGui::SameLine(0, 4);
@@ -931,7 +936,7 @@ void KobaltrakUI::DrawGeneralTab(const PlaybackSnapshot& snap) {
             if (c > 0) ImGui::SameLine(0, 6);
             ImGui::PushID(c);
             ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::Hex(theme::HEX_MANTLE));
-            ImGui::BeginChild("Strip", ImVec2(132, 290), true);
+            ImGui::BeginChild("Strip", ImVec2(154, 294), true);
             {
                 if (m_fonts.uiBold) ImGui::PushFont(m_fonts.uiBold);
                 ImGui::TextColored(theme::Hex(theme::HEX_BLUE), "Channel %02d", c + 1);
@@ -947,20 +952,24 @@ void KobaltrakUI::DrawGeneralTab(const PlaybackSnapshot& snap) {
 
                 bool muted = gv.channels[c].muted;
                 if (ImGui::Checkbox("Mute", &muted)) m_doc.SetChannelMute(c, muted);
-                ImGui::SameLine();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mute Channel %02d", c + 1);
+                ImGui::SameLine(0, 6);
                 bool sur = gv.channels[c].surround;
-                if (ImGui::Checkbox("Sur", &sur)) m_doc.SetChannelSurround(c, sur);
+                if (ImGui::Checkbox("Surround", &sur)) m_doc.SetChannelSurround(c, sur);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Surround sound: phase-inverts one stereo side for a wide effect (cancels when summed to mono)");
 
                 if (m_fonts.uiTabular) ImGui::PushFont(m_fonts.uiTabular);
                 int vol = gv.channels[c].volume;
                 ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "Vol: %02d", vol);
                 ImGui::SetNextItemWidth(-1);
                 if (ImGui::SliderInt("##v", &vol, 0, 64, "")) m_doc.SetChannelVolume(c, vol);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Channel initial volume (0..64)");
 
                 int pan = gv.channels[c].panning;
                 ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "Pan: %03d", pan);
                 ImGui::SetNextItemWidth(-1);
                 if (ImGui::SliderInt("##p", &pan, 0, 256, "")) m_doc.SetChannelPanning(c, pan);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Channel initial stereo panning (0=Left, 128=Center, 256=Right)");
 
                 // FX Slot assignment
                 int curFx = gv.channels[c].mixPlugin;
@@ -978,6 +987,7 @@ void KobaltrakUI::DrawGeneralTab(const PlaybackSnapshot& snap) {
                     }
                     ImGui::EndCombo();
                 }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Route this channel's audio into an FX plugin slot");
 
                 float vu = (c < static_cast<int>(snap.channelVu.size())) ? snap.channelVu[c] : 0.0f;
                 ImGui::ProgressBar(muted ? 0.0f : vu, ImVec2(-1, 10), "");
@@ -1063,7 +1073,23 @@ void KobaltrakUI::DrawStatusBar(const PlaybackSnapshot& snap) {
         float leftMaxW = std::max(80.0f, w - rw - 28.0f);
         ImFont* curF = ImGui::GetFont();
         float fSz = curF->FontSize * ImGui::GetIO().FontGlobalScale;
-        std::string leftText = FontManager::TruncateWithEllipsis(curF, fSz, m_statusNotice, leftMaxW);
+
+        // On Patterns tab, show live plain-English Volume/Effect description for the cursor cell (like OpenMPT)
+        std::string leftRaw = m_statusNotice;
+        if (m_activeTab == 1) {
+            PatternViewData pv = m_doc.GetPatternSnapshot(m_patState.selectedPattern);
+            if (pv.valid && m_patState.cursorRow >= 0 && m_patState.cursorRow < pv.numRows &&
+                m_patState.cursorChn >= 0 && m_patState.cursorChn < pv.numChannels) {
+                const auto& cell = pv.cells[static_cast<size_t>(m_patState.cursorRow) * pv.numChannels + m_patState.cursorChn];
+                std::string vd = ModuleDoc::DescribeVolCmd(cell.volCmd, cell.vol);
+                std::string ed = ModuleDoc::DescribeEffect(cell.cmd, cell.param, pv.isXMMod);
+                if (!vd.empty() && !ed.empty()) leftRaw = vd + "  |  " + ed;
+                else if (!ed.empty()) leftRaw = ed;
+                else if (!vd.empty()) leftRaw = vd;
+            }
+        }
+
+        std::string leftText = FontManager::TruncateWithEllipsis(curF, fSz, leftRaw, leftMaxW);
         ImGui::TextColored(theme::Hex(theme::HEX_TEXT), "%s", leftText.c_str());
 
         if (w - rw - 14.0f > 80.0f) {
@@ -1071,6 +1097,10 @@ void KobaltrakUI::DrawStatusBar(const PlaybackSnapshot& snap) {
             ImGui::SetCursorPosX(w - rw - 14.0f);
             if (m_fonts.uiTabular) ImGui::PushFont(m_fonts.uiTabular);
             ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "%s", right);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Click to open Audio & MIDI Preferences (Ctrl+F1)");
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) m_dialogs.showSetup = true;
+            }
             if (m_fonts.uiTabular) ImGui::PopFont();
         }
     }

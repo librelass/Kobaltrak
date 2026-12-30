@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@
 #include <poll.h>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -212,6 +214,15 @@ public:
             return false;
         }
         fn_XStoreName(m_display, m_window, title.c_str());
+        if (fn_XChangeProperty) {
+            unsigned long netWmName = fn_XInternAtom(m_display, "_NET_WM_NAME", 0);
+            unsigned long utf8Str = fn_XInternAtom(m_display, "UTF8_STRING", 0);
+            if (netWmName && utf8Str) {
+                fn_XChangeProperty(m_display, m_window, netWmName, utf8Str, 8, 0 /* PropModeReplace */,
+                                   reinterpret_cast<const unsigned char*>(title.c_str()),
+                                   static_cast<int>(title.size()));
+            }
+        }
         m_wmDeleteAtom = fn_XInternAtom(m_display, "WM_DELETE_WINDOW", 0);
         if (m_wmDeleteAtom) {
             fn_XSetWMProtocols(m_display, m_window, &m_wmDeleteAtom, 1);
@@ -222,6 +233,7 @@ public:
         if (fn_XSync) fn_XSync(m_display, 0);
         else fn_XFlush(m_display);
         m_closeRequested = false;
+        m_resized = false;
         return true;
     }
 
@@ -232,6 +244,23 @@ public:
         fn_XResizeWindow(m_display, m_window, m_width, m_height);
         fn_XFlush(m_display);
     }
+
+    void Sync() {
+        if (!m_display) return;
+        if (fn_XSync) fn_XSync(m_display, 0);
+        else if (fn_XFlush) fn_XFlush(m_display);
+    }
+
+    bool ConsumeResized(uint32_t& outW, uint32_t& outH) {
+        if (!m_resized) return false;
+        m_resized = false;
+        outW = m_width;
+        outH = m_height;
+        return true;
+    }
+
+    uint32_t Width() const { return m_width; }
+    uint32_t Height() const { return m_height; }
 
     // Returns true if window was closed by user
     bool PumpEvents() {
@@ -248,6 +277,24 @@ public:
                     m_window = 0;
                     m_closeRequested = true;
                     break;
+                }
+            }
+            // ConfigureNotify = 22: window resized by WM/user
+            // (XConfigureEvent: window @ 40, width @ 56, height @ 60 on x86-64 LP64).
+            if (evType == 22) {
+                unsigned long cfgWin = *reinterpret_cast<const unsigned long*>(evBuf + 40);
+                if (cfgWin == m_window) {
+                    int newW = *reinterpret_cast<const int*>(evBuf + 56);
+                    int newH = *reinterpret_cast<const int*>(evBuf + 60);
+                    if (newW > 0 && newH > 0) {
+                        uint32_t uw = static_cast<uint32_t>(newW);
+                        uint32_t uh = static_cast<uint32_t>(newH);
+                        if (uw != m_width || uh != m_height) {
+                            m_width = uw;
+                            m_height = uh;
+                            m_resized = true;
+                        }
+                    }
                 }
             }
             // ClientMessage = 33; data.l[0] at offset 56 on x86-64 LP64 XClientMessageEvent
@@ -273,6 +320,7 @@ public:
         m_display = nullptr;
         m_window = 0;
         m_closeRequested = false;
+        m_resized = false;
     }
 
     bool IsOpen() const { return m_display != nullptr && m_window != 0; }
@@ -291,6 +339,7 @@ private:
     using PFN_XMapWindow = int (*)(void*, unsigned long);
     using PFN_XResizeWindow = int (*)(void*, unsigned long, unsigned int, unsigned int);
     using PFN_XStoreName = int (*)(void*, unsigned long, const char*);
+    using PFN_XChangeProperty = int (*)(void*, unsigned long, unsigned long, unsigned long, int, int, const unsigned char*, int);
     using PFN_XInternAtom = unsigned long (*)(void*, const char*, int);
     using PFN_XSetWMProtocols = int (*)(void*, unsigned long, unsigned long*, int);
     using PFN_XSelectInput = int (*)(void*, unsigned long, long);
@@ -322,6 +371,7 @@ private:
         fn_XMapWindow = reinterpret_cast<PFN_XMapWindow>(dlsym(h, "XMapWindow"));
         fn_XResizeWindow = reinterpret_cast<PFN_XResizeWindow>(dlsym(h, "XResizeWindow"));
         fn_XStoreName = reinterpret_cast<PFN_XStoreName>(dlsym(h, "XStoreName"));
+        fn_XChangeProperty = reinterpret_cast<PFN_XChangeProperty>(dlsym(h, "XChangeProperty"));
         fn_XInternAtom = reinterpret_cast<PFN_XInternAtom>(dlsym(h, "XInternAtom"));
         fn_XSetWMProtocols = reinterpret_cast<PFN_XSetWMProtocols>(dlsym(h, "XSetWMProtocols"));
         fn_XSelectInput = reinterpret_cast<PFN_XSelectInput>(dlsym(h, "XSelectInput"));
@@ -347,6 +397,7 @@ private:
     static inline PFN_XMapWindow fn_XMapWindow = nullptr;
     static inline PFN_XResizeWindow fn_XResizeWindow = nullptr;
     static inline PFN_XStoreName fn_XStoreName = nullptr;
+    static inline PFN_XChangeProperty fn_XChangeProperty = nullptr;
     static inline PFN_XInternAtom fn_XInternAtom = nullptr;
     static inline PFN_XSetWMProtocols fn_XSetWMProtocols = nullptr;
     static inline PFN_XSelectInput fn_XSelectInput = nullptr;
@@ -361,6 +412,7 @@ private:
     uint32_t m_width = 640;
     uint32_t m_height = 400;
     bool m_closeRequested = false;
+    bool m_resized = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -628,6 +680,11 @@ public:
             if (m_plugin->destroy) m_plugin->destroy(m_plugin);
             m_plugin = nullptr;
         }
+        {
+            std::lock_guard<std::mutex> lk(m_eventLoopMutex);
+            m_registeredFds.clear();
+            m_registeredTimers.clear();
+        }
         ReleaseClapModule(m_module);
         m_module = nullptr;
     }
@@ -780,6 +837,11 @@ public:
 
     void Process(float* pOutL, float* pOutR, uint32 numFrames) override {
         if (!m_plugin || !m_plugin->process || !m_mixBuffer.Ok() || numFrames == 0) return;
+        struct AudioThreadScope {
+            bool prev;
+            AudioThreadScope() : prev(s_inAudioThread) { s_inAudioThread = true; }
+            ~AudioThreadScope() { s_inAudioThread = prev; }
+        } audioScope;
         numFrames = std::min<uint32>(numFrames, MIXBUFFERSIZE);
         // Never call activate() from the audio thread (CLAP spec main-thread only)
         if (!m_activated) return;
@@ -948,21 +1010,47 @@ public:
         return m_hasGui;
     }
 
-    bool IsNativeGuiOpen() const override { return m_guiCreated && m_x11Win.IsOpen(); }
+    bool IsNativeGuiOpen() const override { return m_guiCreated && (m_guiFloating || m_x11Win.IsOpen()); }
 
     bool OpenNativeGui(const std::string& title) override {
-        if (!m_hasGui || !m_extGui || !m_plugin || !m_extGui->create || !m_extGui->set_parent) return false;
+        if (!m_hasGui || !m_extGui || !m_plugin || !m_extGui->create) return false;
         if (IsNativeGuiOpen()) return true;
         X11PluginWindow::EnsureNonFatalErrorHandler();
+
+        if (m_guiFloating) {
+            if (!m_extGui->create(m_plugin, CLAP_WINDOW_API_X11, true)) return false;
+            m_guiCreated = true;
+            if (m_extGui->set_scale) m_extGui->set_scale(m_plugin, 1.0);
+            if (m_extGui->suggest_title) m_extGui->suggest_title(m_plugin, title.c_str());
+            if (m_extGui->show) m_extGui->show(m_plugin);
+            PumpClapEventLoop();
+            return true;
+        }
+
+        if (!m_extGui->set_parent) return false;
         if (!m_extGui->create(m_plugin, CLAP_WINDOW_API_X11, false)) return false;
         m_guiCreated = true;
 
-        uint32_t w = 640, h = 420;
-        if (m_extGui->get_size) m_extGui->get_size(m_plugin, &w, &h);
+        // Per CLAP gui.h: set_scale before get_size, then create parent, set_parent, and show
+        if (m_extGui->set_scale) {
+            m_extGui->set_scale(m_plugin, 1.0);
+        }
+        uint32_t w = 800, h = 520;
+        if (m_extGui->get_size) {
+            uint32_t gw = 0, gh = 0;
+            if (m_extGui->get_size(m_plugin, &gw, &gh) && gw > 0 && gh > 0) {
+                w = gw;
+                h = gh;
+            }
+        }
         if (!m_x11Win.Create(title, w, h)) {
             if (m_extGui->destroy) m_extGui->destroy(m_plugin);
             m_guiCreated = false;
             return false;
+        }
+        if ((m_x11Win.Width() != w || m_x11Win.Height() != h) &&
+            m_extGui->can_resize && m_extGui->can_resize(m_plugin) && m_extGui->set_size) {
+            m_extGui->set_size(m_plugin, m_x11Win.Width(), m_x11Win.Height());
         }
         clap_window_t win{};
         win.api = CLAP_WINDOW_API_X11;
@@ -974,6 +1062,8 @@ public:
             return false;
         }
         if (m_extGui->show) m_extGui->show(m_plugin);
+        m_x11Win.Sync();
+        PumpClapEventLoop();
         return true;
     }
 
@@ -987,12 +1077,19 @@ public:
     }
 
     void PumpNativeGui() override {
-        if (m_callbackRequested.exchange(false, std::memory_order_acq_rel) && m_plugin && m_plugin->on_main_thread) {
-            m_plugin->on_main_thread(m_plugin);
-        }
-        if (IsNativeGuiOpen()) {
+        PumpClapEventLoop();
+        if (m_guiCreated && !m_guiFloating && m_x11Win.IsOpen()) {
             if (m_x11Win.PumpEvents()) {
                 CloseNativeGui();
+                return;
+            }
+            uint32_t newW = 0, newH = 0;
+            if (m_x11Win.ConsumeResized(newW, newH) && m_extGui && m_plugin &&
+                m_extGui->can_resize && m_extGui->can_resize(m_plugin) && m_extGui->set_size) {
+                if (m_extGui->adjust_size) {
+                    m_extGui->adjust_size(m_plugin, &newW, &newH);
+                }
+                m_extGui->set_size(m_plugin, newW, newH);
             }
         }
     }
@@ -1066,7 +1163,8 @@ private:
                   std::string name, std::string vendor, bool isInst)
         : KobaltrakMixPlugin(factory, sndFile, mixStruct, PluginInfo::CLAP,
                              std::move(id), std::move(path), std::move(name), std::move(vendor), isInst)
-        , m_module(mod) {
+        , m_module(mod)
+        , m_mainThreadId(std::this_thread::get_id()) {
         m_inEventsStorage.reserve(kMaxClapEvents);
         m_inEventPtrs.reserve(kMaxClapEvents);
         m_host.clap_version = CLAP_VERSION_INIT;
@@ -1088,9 +1186,17 @@ private:
     static const void* HostGetExtension(const clap_host_t*, const char* extId) {
         if (!extId) return nullptr;
         static const clap_host_params_t s_hostParams = {
-            [](const clap_host_t*, clap_param_rescan_flags) {},
+            [](const clap_host_t* h, clap_param_rescan_flags flags) {
+                if (h && h->host_data && flags != 0) {
+                    static_cast<ClapMixPlugin*>(h->host_data)->m_rescanRequested.store(true, std::memory_order_release);
+                }
+            },
             [](const clap_host_t*, clap_id, clap_param_clear_flags) {},
-            [](const clap_host_t*) {}
+            [](const clap_host_t* h) {
+                if (h && h->host_data) {
+                    static_cast<ClapMixPlugin*>(h->host_data)->m_flushRequested.store(true, std::memory_order_release);
+                }
+            }
         };
         static const clap_host_state_t s_hostState = {
             [](const clap_host_t*) {}
@@ -1114,6 +1220,82 @@ private:
                 }
             }
         };
+        static const clap_host_posix_fd_support_t s_hostPosixFd = {
+            [](const clap_host_t* h, int fd, clap_posix_fd_flags_t flags) -> bool {
+                if (!h || !h->host_data || fd < 0) return false;
+                auto* self = static_cast<ClapMixPlugin*>(h->host_data);
+                std::lock_guard<std::mutex> lk(self->m_eventLoopMutex);
+                for (const auto& e : self->m_registeredFds) {
+                    if (e.fd == fd) return false;
+                }
+                self->m_registeredFds.push_back({fd, flags});
+                return true;
+            },
+            [](const clap_host_t* h, int fd, clap_posix_fd_flags_t flags) -> bool {
+                if (!h || !h->host_data || fd < 0) return false;
+                auto* self = static_cast<ClapMixPlugin*>(h->host_data);
+                std::lock_guard<std::mutex> lk(self->m_eventLoopMutex);
+                for (auto& e : self->m_registeredFds) {
+                    if (e.fd == fd) {
+                        e.flags = flags;
+                        return true;
+                    }
+                }
+                return false;
+            },
+            [](const clap_host_t* h, int fd) -> bool {
+                if (!h || !h->host_data) return false;
+                auto* self = static_cast<ClapMixPlugin*>(h->host_data);
+                std::lock_guard<std::mutex> lk(self->m_eventLoopMutex);
+                for (auto it = self->m_registeredFds.begin(); it != self->m_registeredFds.end(); ++it) {
+                    if (it->fd == fd) {
+                        self->m_registeredFds.erase(it);
+                        return true;
+                    }
+                }
+                return false;
+            }
+        };
+        static const clap_host_timer_support_t s_hostTimer = {
+            [](const clap_host_t* h, uint32_t periodMs, clap_id* timerId) -> bool {
+                if (!h || !h->host_data || !timerId) return false;
+                auto* self = static_cast<ClapMixPlugin*>(h->host_data);
+                std::lock_guard<std::mutex> lk(self->m_eventLoopMutex);
+                clap_id id = self->m_nextTimerId++;
+                if (id == 0 || id == UINT32_MAX) {
+                    id = 1;
+                    self->m_nextTimerId = 2;
+                }
+                uint32_t clampedMs = std::max<uint32_t>(periodMs, 1u);
+                self->m_registeredTimers.push_back({
+                    id, clampedMs, std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs)
+                });
+                *timerId = id;
+                return true;
+            },
+            [](const clap_host_t* h, clap_id timerId) -> bool {
+                if (!h || !h->host_data) return false;
+                auto* self = static_cast<ClapMixPlugin*>(h->host_data);
+                std::lock_guard<std::mutex> lk(self->m_eventLoopMutex);
+                for (auto it = self->m_registeredTimers.begin(); it != self->m_registeredTimers.end(); ++it) {
+                    if (it->id == timerId) {
+                        self->m_registeredTimers.erase(it);
+                        return true;
+                    }
+                }
+                return false;
+            }
+        };
+        static const clap_host_thread_check_t s_hostThreadCheck = {
+            [](const clap_host_t* h) -> bool {
+                if (!h || !h->host_data) return false;
+                auto* self = static_cast<ClapMixPlugin*>(h->host_data);
+                return !s_inAudioThread && (std::this_thread::get_id() == self->m_mainThreadId);
+            },
+            [](const clap_host_t*) -> bool {
+                return s_inAudioThread;
+            }
+        };
         static const clap_host_log_t s_hostLog = {
             [](const clap_host_t*, clap_log_severity, const char*) {}
         };
@@ -1123,6 +1305,9 @@ private:
         if (std::strcmp(extId, CLAP_EXT_PARAMS) == 0) return &s_hostParams;
         if (std::strcmp(extId, CLAP_EXT_STATE) == 0) return &s_hostState;
         if (std::strcmp(extId, CLAP_EXT_GUI) == 0) return &s_hostGui;
+        if (std::strcmp(extId, CLAP_EXT_POSIX_FD_SUPPORT) == 0) return &s_hostPosixFd;
+        if (std::strcmp(extId, CLAP_EXT_TIMER_SUPPORT) == 0) return &s_hostTimer;
+        if (std::strcmp(extId, CLAP_EXT_THREAD_CHECK) == 0) return &s_hostThreadCheck;
         if (std::strcmp(extId, CLAP_EXT_LOG) == 0) return &s_hostLog;
         if (std::strcmp(extId, CLAP_EXT_LATENCY) == 0) return &s_hostLatency;
         return nullptr;
@@ -1144,6 +1329,8 @@ private:
             m_extGui     = static_cast<const clap_plugin_gui_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_GUI));
             m_extLatency = static_cast<const clap_plugin_latency_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_LATENCY));
             m_extAudio   = static_cast<const clap_plugin_audio_ports_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_AUDIO_PORTS));
+            m_extPosixFd = static_cast<const clap_plugin_posix_fd_support_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_POSIX_FD_SUPPORT));
+            m_extTimer   = static_cast<const clap_plugin_timer_support_t*>(m_plugin->get_extension(m_plugin, CLAP_EXT_TIMER_SUPPORT));
         }
 
         m_inPortChns.clear();
@@ -1215,8 +1402,15 @@ private:
                 }
             }
         }
-        m_hasGui = (m_extGui && m_extGui->is_api_supported &&
-                    m_extGui->is_api_supported(m_plugin, CLAP_WINDOW_API_X11, false));
+        m_guiFloating = false;
+        if (m_extGui && m_extGui->is_api_supported) {
+            if (m_extGui->is_api_supported(m_plugin, CLAP_WINDOW_API_X11, false)) {
+                m_hasGui = true;
+            } else if (m_extGui->is_api_supported(m_plugin, CLAP_WINDOW_API_X11, true)) {
+                m_hasGui = true;
+                m_guiFloating = true;
+            }
+        }
         RefreshParamMetadata();
         Resume();
         if (!m_activated) {
@@ -1262,7 +1456,126 @@ private:
         m_paramPendingCount.store(m_paramMeta.size(), std::memory_order_release);
     }
 
-    void FlushQueuedParamsMainThread() {
+    void PumpClapEventLoop() {
+        if (!m_plugin) return;
+
+        if (m_callbackRequested.exchange(false, std::memory_order_acq_rel) && m_plugin->on_main_thread) {
+            m_plugin->on_main_thread(m_plugin);
+        }
+
+        if (m_flushRequested.exchange(false, std::memory_order_acq_rel) && !m_isSongPlaying &&
+            !m_processingActive.load(std::memory_order_acquire) && m_extParams && m_extParams->flush) {
+            FlushQueuedParamsMainThread(true);
+        }
+
+        if (m_rescanRequested.exchange(false, std::memory_order_acq_rel) &&
+            m_extParams && m_extParams->get_value) {
+            // Refresh cached plain values in-place without reallocating RT-read m_paramPendingFlush
+            std::lock_guard<std::mutex> lk(m_metaMutex);
+            for (auto& pm : m_paramMeta) {
+                double got = pm.cachedPlain;
+                if (m_extParams->get_value(m_plugin, pm.id, &got) && std::isfinite(got)) {
+                    pm.cachedPlain = got;
+                }
+            }
+        }
+
+        // 1. Poll registered CLAP POSIX FDs (non-blocking) for Linux X11/XCB/pipe GUI event loops
+        std::vector<ClapFdEntry> fdSnap;
+        {
+            std::lock_guard<std::mutex> lk(m_eventLoopMutex);
+            fdSnap = m_registeredFds;
+        }
+        if (!fdSnap.empty()) {
+            if (!m_extPosixFd && m_plugin->get_extension) {
+                m_extPosixFd = static_cast<const clap_plugin_posix_fd_support_t*>(
+                    m_plugin->get_extension(m_plugin, CLAP_EXT_POSIX_FD_SUPPORT));
+            }
+            if (m_extPosixFd && m_extPosixFd->on_fd) {
+                std::vector<pollfd> pfds(fdSnap.size());
+                for (size_t i = 0; i < fdSnap.size(); ++i) {
+                    pfds[i].fd = fdSnap[i].fd;
+                    short ev = 0;
+                    if (fdSnap[i].flags & CLAP_POSIX_FD_READ) ev |= POLLIN;
+                    if (fdSnap[i].flags & CLAP_POSIX_FD_WRITE) ev |= POLLOUT;
+                    pfds[i].events = ev;
+                    pfds[i].revents = 0;
+                }
+                int ready = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 0);
+                if (ready > 0) {
+                    for (size_t i = 0; i < fdSnap.size(); ++i) {
+                        clap_posix_fd_flags_t outFlags = 0;
+                        if ((pfds[i].revents & POLLIN) && (fdSnap[i].flags & CLAP_POSIX_FD_READ)) {
+                            outFlags |= CLAP_POSIX_FD_READ;
+                        }
+                        if ((pfds[i].revents & POLLOUT) && (fdSnap[i].flags & CLAP_POSIX_FD_WRITE)) {
+                            outFlags |= CLAP_POSIX_FD_WRITE;
+                        }
+                        if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                            outFlags |= CLAP_POSIX_FD_ERROR;
+                        }
+                        if (outFlags == 0) continue;
+
+                        bool stillRegistered = false;
+                        {
+                            std::lock_guard<std::mutex> lk(m_eventLoopMutex);
+                            for (const auto& cur : m_registeredFds) {
+                                if (cur.fd == fdSnap[i].fd) { stillRegistered = true; break; }
+                            }
+                        }
+                        if (stillRegistered) {
+                            m_extPosixFd->on_fd(m_plugin, fdSnap[i].fd, outFlags);
+                        }
+                        if (pfds[i].revents & POLLNVAL) {
+                            std::lock_guard<std::mutex> lk(m_eventLoopMutex);
+                            for (auto it = m_registeredFds.begin(); it != m_registeredFds.end(); ++it) {
+                                if (it->fd == fdSnap[i].fd) { m_registeredFds.erase(it); break; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fire elapsed CLAP timers (drives Linux GUI repaints, animations, and UI timers)
+        auto now = std::chrono::steady_clock::now();
+        std::vector<clap_id> dueTimers;
+        {
+            std::lock_guard<std::mutex> lk(m_eventLoopMutex);
+            for (auto& t : m_registeredTimers) {
+                if (now >= t.nextFire) {
+                    t.nextFire = now + std::chrono::milliseconds(t.periodMs);
+                    dueTimers.push_back(t.id);
+                }
+            }
+        }
+        if (!dueTimers.empty()) {
+            if (!m_extTimer && m_plugin->get_extension) {
+                m_extTimer = static_cast<const clap_plugin_timer_support_t*>(
+                    m_plugin->get_extension(m_plugin, CLAP_EXT_TIMER_SUPPORT));
+            }
+            if (m_extTimer && m_extTimer->on_timer) {
+                for (clap_id tid : dueTimers) {
+                    bool stillRegistered = false;
+                    {
+                        std::lock_guard<std::mutex> lk(m_eventLoopMutex);
+                        for (const auto& cur : m_registeredTimers) {
+                            if (cur.id == tid) { stillRegistered = true; break; }
+                        }
+                    }
+                    if (stillRegistered) {
+                        m_extTimer->on_timer(m_plugin, tid);
+                    }
+                }
+            }
+        }
+
+        if (m_callbackRequested.exchange(false, std::memory_order_acq_rel) && m_plugin->on_main_thread) {
+            m_plugin->on_main_thread(m_plugin);
+        }
+    }
+
+    void FlushQueuedParamsMainThread(bool allowEmpty = false) {
         std::vector<ClapEventUnion> evs;
         const size_t pendCnt = m_paramPendingCount.load(std::memory_order_acquire);
         QueuedParamMsg pm;
@@ -1283,7 +1596,7 @@ private:
             u.param.value = pm.plainOrNorm;
             evs.push_back(u);
         }
-        if (evs.empty()) return;
+        if (evs.empty() && !allowEmpty) return;
         std::vector<const clap_event_header_t*> ptrs;
         for (const auto& e : evs) ptrs.push_back(&e.header);
         clap_input_events_t in{};
@@ -1300,7 +1613,21 @@ private:
         m_extParams->flush(m_plugin, &in, &out);
     }
 
+    struct ClapFdEntry {
+        int fd = -1;
+        clap_posix_fd_flags_t flags = 0;
+    };
+
+    struct ClapTimerEntry {
+        clap_id id = 0;
+        uint32_t periodMs = 16;
+        std::chrono::steady_clock::time_point nextFire;
+    };
+
+    static inline thread_local bool s_inAudioThread = false;
+
     SharedClapModule* m_module = nullptr;
+    std::thread::id m_mainThreadId;
     clap_host_t m_host{};
     const clap_plugin_t* m_plugin = nullptr;
     const clap_plugin_params_t* m_extParams = nullptr;
@@ -1308,9 +1635,16 @@ private:
     const clap_plugin_gui_t* m_extGui = nullptr;
     const clap_plugin_latency_t* m_extLatency = nullptr;
     const clap_plugin_audio_ports_t* m_extAudio = nullptr;
+    const clap_plugin_posix_fd_support_t* m_extPosixFd = nullptr;
+    const clap_plugin_timer_support_t* m_extTimer = nullptr;
     bool m_supportsClapNotes = true;
     bool m_supportsMidiNotes = false;
     bool m_hasGui = false;
+
+    std::mutex m_eventLoopMutex;
+    std::vector<ClapFdEntry> m_registeredFds;
+    std::vector<ClapTimerEntry> m_registeredTimers;
+    clap_id m_nextTimerId = 1;
 
     std::vector<uint32_t> m_inPortChns;
     std::vector<uint32_t> m_outPortChns;
@@ -1333,10 +1667,13 @@ private:
     bool m_activated = false;
     std::atomic<bool> m_processingActive{false};
     std::atomic<bool> m_callbackRequested{false};
+    std::atomic<bool> m_flushRequested{false};
+    std::atomic<bool> m_rescanRequested{false};
     double m_sampleRate = 48000.0;
     int64_t m_steadyTime = 0;
 
     bool m_guiCreated = false;
+    bool m_guiFloating = false;
     X11PluginWindow m_x11Win;
 };
 
@@ -1515,6 +1852,14 @@ void MergeLv2Port(std::vector<Lv2PortDesc>& ports, Lv2PortDesc incoming) {
             if (existing.name.empty()) existing.name = std::move(incoming.name);
             if (existing.unit.empty()) existing.unit = std::move(incoming.unit);
             if (existing.scalePoints.empty() && !incoming.scalePoints.empty()) existing.scalePoints = std::move(incoming.scalePoints);
+            if (existing.minVal == 0.0f && existing.maxVal == 1.0f &&
+                (incoming.minVal != 0.0f || incoming.maxVal != 1.0f)) {
+                existing.minVal = incoming.minVal;
+                existing.maxVal = incoming.maxVal;
+            }
+            if (existing.defaultVal == 0.0f && incoming.defaultVal != 0.0f) {
+                existing.defaultVal = incoming.defaultVal;
+            }
             existing.isToggle = existing.isToggle || incoming.isToggle;
             existing.isInteger = existing.isInteger || incoming.isInteger;
             existing.isLogarithmic = existing.isLogarithmic || incoming.isLogarithmic;
@@ -1624,9 +1969,18 @@ bool ParsePortBlankNode(const std::vector<std::string>& toks, size_t& i,
     return hasIndex;
 }
 
+struct Lv2TtlParseState {
+    std::map<std::string, Lv2PluginDesc> plugins;
+    std::map<std::string, Lv2UiDesc> uis;
+    std::map<std::string, std::string> binaries;
+    std::map<std::string, std::vector<std::string>> reqFeatures;
+    std::map<std::string, std::vector<std::string>> pluginUiRefs;
+};
+
 void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
-                  std::map<std::string, Lv2PluginDesc>& plugins,
+                  Lv2TtlParseState& state,
                   std::vector<fs::path>& seeAlsoFiles) {
+    auto& plugins = state.plugins;
     std::string content = ReadTextFileStr(ttlPath);
     if (content.empty()) return;
 
@@ -1732,15 +2086,29 @@ void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
                         objUri.find("GeneratorPlugin") != std::string::npos) {
                         pl.isInstrument = true;
                     }
+                } else if ((objUri == lv2_uri::kUiX11 || objUri.find("#X11UI") != std::string::npos) &&
+                           subj.find("://") != std::string::npos) {
+                    auto& ui = state.uis[subj];
+                    ui.uri = subj;
+                    ui.isX11 = true;
                 }
-            } else if (curPred.find("lv2core#binary") != std::string::npos || curPred.find(":binary") != std::string::npos) {
+            } else if (curPred.find("extensions/ui#ui") != std::string::npos ||
+                       curPred.ends_with(":ui") || curPred.ends_with("#ui")) {
+                if (subj.find("://") != std::string::npos && !objUri.empty()) {
+                    auto& refs = state.pluginUiRefs[subj];
+                    if (std::find(refs.begin(), refs.end(), objUri) == refs.end()) {
+                        refs.push_back(objUri);
+                    }
+                }
+            } else if (curPred.find("lv2core#binary") != std::string::npos ||
+                       curPred.find("extensions/ui#binary") != std::string::npos ||
+                       curPred.find(":binary") != std::string::npos) {
                 std::string rel = Unquote(objTok);
                 if (rel.rfind("file://", 0) == 0) rel = rel.substr(7);
                 fs::path bin = (!rel.empty() && rel[0] == '/') ? fs::path(rel) : (fs::path(bundleDir) / rel);
-                auto& pl = plugins[subj];
-                pl.uri = subj;
-                pl.bundleDir = bundleDir;
-                pl.binaryPath = bin.string();
+                if (subj.find("://") != std::string::npos) {
+                    state.binaries[subj] = bin.string();
+                }
             } else if (curPred.find("seeAlso") != std::string::npos) {
                 std::string rel = Unquote(objTok);
                 if (rel.rfind("file://", 0) == 0) rel = rel.substr(7);
@@ -1751,7 +2119,7 @@ void ParseTtlFile(const fs::path& ttlPath, const std::string& bundleDir,
                 }
             } else if (curPred.find("requiredFeature") != std::string::npos) {
                 if (subj.find("://") != std::string::npos && !objUri.empty()) {
-                    auto& reqs = plugins[subj].requiredFeatures;
+                    auto& reqs = state.reqFeatures[subj];
                     if (std::find(reqs.begin(), reqs.end(), objUri) == reqs.end()) {
                         reqs.push_back(objUri);
                     }
@@ -1848,6 +2216,8 @@ public:
     }
 
     ~Lv2MixPlugin() override {
+        CloseNativeGui();
+        StopWorkerThread();
         Suspend();
         if (m_handle && m_desc && m_desc->cleanup) {
             m_desc->cleanup(m_handle);
@@ -1970,7 +2340,7 @@ public:
             }
         }
 
-        // Reset all Atom input/output buffers and write incoming MIDI events into primary AtomIn
+        // Reset all Atom input/output buffers and inject MIDI + UI->DSP Atom messages
         ResetAtomBuffers();
         if (!m_atomInBufs.empty()) {
             auto& buf = m_atomInBufs[0];
@@ -1991,6 +2361,58 @@ public:
             }
         }
 
+        // Inject any UI->DSP Atom eventTransfer messages into their target AtomIn sequence
+        if (!m_atomInBufs.empty()) {
+            std::deque<AtomTransferMsg> uiMsgs;
+            {
+                std::unique_lock<std::mutex> lk(m_uiToDspMutex, std::try_to_lock);
+                if (lk.owns_lock() && !m_uiToDspAtoms.empty()) {
+                    uiMsgs.swap(m_uiToDspAtoms);
+                }
+            }
+            for (const auto& msg : uiMsgs) {
+                if (msg.data.size() < sizeof(LV2_Atom)) continue;
+                size_t targetIdx = 0;
+                for (size_t k = 0; k < m_atomInPortIndices.size(); ++k) {
+                    if (m_atomInPortIndices[k] == msg.portIndex) { targetIdx = k; break; }
+                }
+                auto& buf = m_atomInBufs[targetIdx];
+                auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(buf.data());
+                size_t curEnd = sizeof(LV2_Atom) + seq->atom.size;
+                curEnd = (curEnd + 7) & ~size_t(7);
+                LV2_Atom hdr{};
+                std::memcpy(&hdr, msg.data.data(), sizeof(LV2_Atom));
+                size_t bodyBytes = std::min<size_t>(hdr.size, msg.data.size() - sizeof(LV2_Atom));
+                size_t evSize = sizeof(LV2_Atom_Event) + bodyBytes;
+                size_t padded = (evSize + 7) & ~size_t(7);
+                if (curEnd + padded > buf.size()) continue;
+                auto* ev = reinterpret_cast<LV2_Atom_Event*>(buf.data() + curEnd);
+                ev->time.frames = 0;
+                ev->body.size = static_cast<uint32_t>(bodyBytes);
+                ev->body.type = hdr.type;
+                if (bodyBytes > 0) {
+                    std::memcpy(reinterpret_cast<uint8_t*>(ev) + sizeof(LV2_Atom_Event),
+                                msg.data.data() + sizeof(LV2_Atom), bodyBytes);
+                }
+                curEnd += padded;
+                seq->atom.size = static_cast<uint32_t>(curEnd - sizeof(LV2_Atom));
+            }
+        }
+
+        // Deliver any completed LV2 worker responses on the audio thread
+        if (m_workerIface && m_workerIface->work_response) {
+            std::deque<std::vector<uint8_t>> resps;
+            {
+                std::unique_lock<std::mutex> lk(m_workRespMutex, std::try_to_lock);
+                if (lk.owns_lock() && !m_workResponses.empty()) {
+                    resps.swap(m_workResponses);
+                }
+            }
+            for (const auto& r : resps) {
+                m_workerIface->work_response(m_handle, static_cast<uint32_t>(r.size()), r.data());
+            }
+        }
+
         std::memset(m_dummyAudioIn.data(), 0, numFrames * sizeof(float));
         float* outL = m_mixBuffer.GetOutputBuffer(0);
         float* outR = m_mixBuffer.GetOutputBuffer(1);
@@ -1998,6 +2420,10 @@ public:
         std::memset(outR, 0, numFrames * sizeof(float));
 
         m_desc->run(m_handle, numFrames);
+
+        if (m_workerIface && m_workerIface->end_run) {
+            m_workerIface->end_run(m_handle);
+        }
 
         // Reflect control outputs back to atomics
         for (size_t i = 0; i < m_controlStorage.size(); ++i) {
@@ -2009,17 +2435,215 @@ public:
             }
         }
 
+        // Forward DSP->UI Atom output events if native LV2 UI is open
+        if (m_uiOpenAtomic.load(std::memory_order_acquire) && !m_atomOutBufs.empty()) {
+            std::unique_lock<std::mutex> lk(m_dspToUiMutex, std::try_to_lock);
+            if (lk.owns_lock() && m_dspToUiAtoms.size() < 64) {
+                for (size_t k = 0; k < m_atomOutBufs.size(); ++k) {
+                    const auto& buf = m_atomOutBufs[k];
+                    const auto* seq = reinterpret_cast<const LV2_Atom_Sequence*>(buf.data());
+                    if (seq->atom.type != m_uridAtomSequence || seq->atom.size <= sizeof(LV2_Atom_Sequence_Body)) {
+                        continue;
+                    }
+                    size_t seqEnd = std::min<size_t>(buf.size(), sizeof(LV2_Atom) + seq->atom.size);
+                    size_t off = sizeof(LV2_Atom_Sequence);
+                    while (off + sizeof(LV2_Atom_Event) <= seqEnd && m_dspToUiAtoms.size() < 64) {
+                        const auto* ev = reinterpret_cast<const LV2_Atom_Event*>(buf.data() + off);
+                        size_t atomTotal = sizeof(LV2_Atom) + ev->body.size;
+                        if (off + sizeof(LV2_Atom_Event) + ev->body.size > seqEnd) break;
+                        if (atomTotal <= 4096) {
+                            AtomTransferMsg msg;
+                            msg.portIndex = m_atomOutPortIndices[k];
+                            msg.data.resize(atomTotal);
+                            std::memcpy(msg.data.data(), &ev->body, atomTotal);
+                            m_dspToUiAtoms.push_back(std::move(msg));
+                        }
+                        size_t step = (sizeof(LV2_Atom_Event) + ev->body.size + 7) & ~size_t(7);
+                        if (step == 0) break;
+                        off += step;
+                    }
+                }
+            }
+        }
+
         if (m_numOutChn == 1) {
             std::memcpy(outR, outL, numFrames * sizeof(float));
         }
         ProcessMixOps(pOutL, pOutR, outL, outR, numFrames);
     }
 
-    bool HasNativeGui() const override { return false; }
-    bool IsNativeGuiOpen() const override { return false; }
-    bool OpenNativeGui(const std::string&) override { return false; }
-    void CloseNativeGui() override {}
-    void PumpNativeGui() override {}
+    bool HasNativeGui() const override { return m_hasUi; }
+    bool IsNativeGuiOpen() const override { return m_uiHandle != nullptr && m_x11Win.IsOpen(); }
+
+    bool OpenNativeGui(const std::string& title) override {
+        if (!m_hasUi || m_selectedUi.binaryPath.empty() || !m_handle) return false;
+        if (IsNativeGuiOpen()) return true;
+        X11PluginWindow::EnsureNonFatalErrorHandler();
+
+        void* uiDl = dlopen(m_selectedUi.binaryPath.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!uiDl) {
+            m_hasUi = false;
+            return false;
+        }
+        auto uiFn = reinterpret_cast<LV2UI_Descriptor_Function>(dlsym(uiDl, "lv2ui_descriptor"));
+        if (!uiFn) {
+            dlclose(uiDl);
+            m_hasUi = false;
+            return false;
+        }
+        const LV2UI_Descriptor* matchedUi = nullptr;
+        for (uint32_t idx = 0; idx < 4096u; ++idx) {
+            const LV2UI_Descriptor* d = uiFn(idx);
+            if (!d) break;
+            if (d->URI && m_selectedUi.uri == d->URI) {
+                matchedUi = d;
+                break;
+            }
+        }
+        if (!matchedUi || !matchedUi->instantiate) {
+            dlclose(uiDl);
+            m_hasUi = false;
+            return false;
+        }
+
+        if (!m_x11Win.Create(title, 800, 520)) {
+            dlclose(uiDl);
+            return false;
+        }
+
+        m_uiResizeFeatData.handle = this;
+        m_uiResizeFeatData.ui_resize = [](LV2UI_Feature_Handle h, int w, int hh) -> int {
+            if (h && w > 0 && hh > 0) {
+                static_cast<Lv2MixPlugin*>(h)->m_x11Win.Resize(static_cast<uint32_t>(w), static_cast<uint32_t>(hh));
+                return 0;
+            }
+            return 1;
+        };
+        m_uiPortMapFeatData.handle = this;
+        m_uiPortMapFeatData.port_index = [](LV2UI_Feature_Handle h, const char* sym) -> uint32_t {
+            if (!h || !sym) return UINT32_MAX;
+            auto* self = static_cast<Lv2MixPlugin*>(h);
+            for (const auto& p : self->m_meta.ports) {
+                if (p.symbol == sym) return p.index;
+            }
+            return UINT32_MAX;
+        };
+        m_dataAccessFeatData.data_access = m_desc ? m_desc->extension_data : nullptr;
+
+        m_uiFeatures[0] = {lv2_uri::kUiParent, reinterpret_cast<void*>(static_cast<uintptr_t>(m_x11Win.WindowId()))};
+        m_uiFeatures[1] = {lv2_uri::kUiResize, &m_uiResizeFeatData};
+        m_uiFeatures[2] = {lv2_uri::kUiPortMap, &m_uiPortMapFeatData};
+        m_uiFeatures[3] = {lv2_uri::kUridMap, &m_uridMapFeatData};
+        m_uiFeatures[4] = {lv2_uri::kUridUnmap, &m_uridUnmapFeatData};
+        m_uiFeatures[5] = {lv2_uri::kOptions, m_options};
+        m_uiFeatures[6] = {lv2_uri::kLogLog, &m_logFeatData};
+        m_uiFeatures[7] = {lv2_uri::kInstanceAccess, m_handle};
+        m_uiFeatures[8] = {lv2_uri::kDataAccess, &m_dataAccessFeatData};
+        for (size_t k = 0; k < 9; ++k) m_uiFeaturePtrs[k] = &m_uiFeatures[k];
+        m_uiFeaturePtrs[9] = nullptr;
+
+        std::string bpath = m_meta.bundleDir;
+        if (!bpath.empty() && bpath.back() != '/') bpath.push_back('/');
+        LV2UI_Widget widget = nullptr;
+        LV2UI_Handle uiHandle = matchedUi->instantiate(
+            matchedUi, m_meta.uri.c_str(), bpath.c_str(),
+            &Lv2MixPlugin::Lv2UiWriteCb, this, &widget, m_uiFeaturePtrs
+        );
+        if (!uiHandle) {
+            m_x11Win.Destroy();
+            dlclose(uiDl);
+            return false;
+        }
+
+        m_uiDlHandle = uiDl;
+        m_uiDesc = matchedUi;
+        m_uiHandle = uiHandle;
+        if (m_uiDesc->extension_data) {
+            m_uiIdle = static_cast<const LV2UI_Idle_Interface*>(m_uiDesc->extension_data(lv2_uri::kUiIdleInterface));
+            m_uiResizeIface = static_cast<const LV2UI_Resize*>(m_uiDesc->extension_data(lv2_uri::kUiResize));
+            m_uiShow = static_cast<const LV2UI_Show_Interface*>(m_uiDesc->extension_data(lv2_uri::kUiShowInterface));
+        }
+        if (m_uiShow && m_uiShow->show) {
+            m_uiShow->show(m_uiHandle);
+        }
+
+        m_uiLastSentControl.assign(m_controlIndices.size(), 0.0f);
+        for (size_t i = 0; i < m_controlIndices.size(); ++i) {
+            float cur = m_controlValues[i].load(std::memory_order_acquire);
+            m_uiLastSentControl[i] = cur;
+            if (m_uiDesc->port_event) {
+                m_uiDesc->port_event(m_uiHandle, m_meta.ports[m_controlIndices[i]].index, sizeof(float), 0, &cur);
+            }
+        }
+        m_uiOpenAtomic.store(true, std::memory_order_release);
+        m_x11Win.Sync();
+        if (m_uiIdle && m_uiIdle->idle) {
+            m_uiIdle->idle(m_uiHandle);
+        }
+        return true;
+    }
+
+    void CloseNativeGui() override {
+        m_uiOpenAtomic.store(false, std::memory_order_release);
+        if (m_uiHandle && m_uiDesc) {
+            if (m_uiShow && m_uiShow->hide) m_uiShow->hide(m_uiHandle);
+            if (m_uiDesc->cleanup) m_uiDesc->cleanup(m_uiHandle);
+        }
+        m_uiHandle = nullptr;
+        m_uiDesc = nullptr;
+        m_uiIdle = nullptr;
+        m_uiResizeIface = nullptr;
+        m_uiShow = nullptr;
+        if (m_uiDlHandle) {
+            dlclose(m_uiDlHandle);
+            m_uiDlHandle = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_dspToUiMutex);
+            m_dspToUiAtoms.clear();
+        }
+        m_x11Win.Destroy();
+    }
+
+    void PumpNativeGui() override {
+        if (!IsNativeGuiOpen() || !m_uiDesc) return;
+
+        // Sync changed control port values (host/automation/DSP outputs -> UI)
+        if (m_uiDesc->port_event) {
+            for (size_t i = 0; i < m_controlIndices.size(); ++i) {
+                float cur = m_controlValues[i].load(std::memory_order_acquire);
+                if (i < m_uiLastSentControl.size() && std::fabs(cur - m_uiLastSentControl[i]) > 1e-6f) {
+                    m_uiLastSentControl[i] = cur;
+                    m_uiDesc->port_event(m_uiHandle, m_meta.ports[m_controlIndices[i]].index, sizeof(float), 0, &cur);
+                }
+            }
+            // Deliver DSP->UI Atom output events
+            std::deque<AtomTransferMsg> toUi;
+            {
+                std::lock_guard<std::mutex> lk(m_dspToUiMutex);
+                toUi.swap(m_dspToUiAtoms);
+            }
+            for (const auto& msg : toUi) {
+                m_uiDesc->port_event(m_uiHandle, msg.portIndex, static_cast<uint32_t>(msg.data.size()),
+                                     m_uridAtomEventTransfer, msg.data.data());
+            }
+        }
+
+        if (m_uiIdle && m_uiIdle->idle) {
+            if (m_uiIdle->idle(m_uiHandle) != 0) {
+                CloseNativeGui();
+                return;
+            }
+        }
+        if (m_x11Win.PumpEvents()) {
+            CloseNativeGui();
+            return;
+        }
+        uint32_t newW = 0, newH = 0;
+        if (m_x11Win.ConsumeResized(newW, newH) && m_uiResizeIface && m_uiResizeIface->ui_resize) {
+            m_uiResizeIface->ui_resize(m_uiHandle, static_cast<int>(newW), static_cast<int>(newH));
+        }
+    }
 
 protected:
     std::vector<uint8_t> SaveNativeStateBytes() override {
@@ -2134,6 +2758,108 @@ private:
         , m_dummyAudioOut(MIXBUFFERSIZE, 0.0f)
         , m_dummyPortBuf(std::max<size_t>(MIXBUFFERSIZE * sizeof(float), 8192), 0) {}
 
+    struct AtomTransferMsg {
+        uint32_t portIndex = 0;
+        std::vector<uint8_t> data;
+    };
+
+    static LV2_Worker_Status WorkerRespondCb(LV2_Worker_Respond_Handle h, uint32_t size, const void* data) {
+        if (!h || (!data && size > 0) || size > 65536u) return LV2_WORKER_ERR_UNKNOWN;
+        auto* self = static_cast<Lv2MixPlugin*>(h);
+        std::lock_guard<std::mutex> lk(self->m_workRespMutex);
+        if (self->m_workResponses.size() >= 128) return LV2_WORKER_ERR_NO_SPACE;
+        std::vector<uint8_t> bytes(size);
+        if (size > 0) std::memcpy(bytes.data(), data, size);
+        self->m_workResponses.push_back(std::move(bytes));
+        return LV2_WORKER_SUCCESS;
+    }
+
+    static LV2_Worker_Status WorkerScheduleCb(LV2_Worker_Schedule_Handle h, uint32_t size, const void* data) {
+        if (!h || (!data && size > 0) || size > 65536u) return LV2_WORKER_ERR_UNKNOWN;
+        auto* self = static_cast<Lv2MixPlugin*>(h);
+        if (!self->m_workerIface || !self->m_workerIface->work) return LV2_WORKER_ERR_UNKNOWN;
+        {
+            std::lock_guard<std::mutex> lk(self->m_workReqMutex);
+            if (self->m_workRequests.size() >= 128) return LV2_WORKER_ERR_NO_SPACE;
+            std::vector<uint8_t> bytes(size);
+            if (size > 0) std::memcpy(bytes.data(), data, size);
+            self->m_workRequests.push_back(std::move(bytes));
+        }
+        self->m_workCv.notify_one();
+        return LV2_WORKER_SUCCESS;
+    }
+
+    static void Lv2UiWriteCb(LV2UI_Controller ctrl, uint32_t portIndex, uint32_t bufferSize,
+                             uint32_t portProtocol, const void* buffer) {
+        if (!ctrl || !buffer) return;
+        auto* self = static_cast<Lv2MixPlugin*>(ctrl);
+        if (portProtocol == 0 && bufferSize == sizeof(float)) {
+            float val = 0.0f;
+            std::memcpy(&val, buffer, sizeof(float));
+            if (!std::isfinite(val)) return;
+            for (size_t i = 0; i < self->m_controlIndices.size(); ++i) {
+                const auto& pd = self->m_meta.ports[self->m_controlIndices[i]];
+                if (pd.index == portIndex && pd.kind == Lv2PortDesc::ControlIn) {
+                    float clamped = std::clamp(val, pd.minVal, pd.maxVal);
+                    self->m_controlValues[i].store(clamped, std::memory_order_release);
+                    if (i < self->m_uiLastSentControl.size()) self->m_uiLastSentControl[i] = clamped;
+                    break;
+                }
+            }
+        } else if (portProtocol == self->m_uridAtomEventTransfer &&
+                   bufferSize >= sizeof(LV2_Atom) && bufferSize <= 4096) {
+            std::lock_guard<std::mutex> lk(self->m_uiToDspMutex);
+            if (self->m_uiToDspAtoms.size() < 64) {
+                AtomTransferMsg msg;
+                msg.portIndex = portIndex;
+                msg.data.resize(bufferSize);
+                std::memcpy(msg.data.data(), buffer, bufferSize);
+                self->m_uiToDspAtoms.push_back(std::move(msg));
+            }
+        }
+    }
+
+    void StartWorkerThreadIfNeeded() {
+        if (m_workerThread.joinable() || !m_workerIface || !m_workerIface->work) return;
+        m_workerStop.store(false, std::memory_order_release);
+        m_workerThread = std::thread([this]() {
+            while (true) {
+                std::deque<std::vector<uint8_t>> batch;
+                {
+                    std::unique_lock<std::mutex> lk(m_workReqMutex);
+                    m_workCv.wait(lk, [this]() {
+                        return m_workerStop.load(std::memory_order_acquire) || !m_workRequests.empty();
+                    });
+                    if (m_workerStop.load(std::memory_order_acquire) && m_workRequests.empty()) break;
+                    batch.swap(m_workRequests);
+                }
+                for (const auto& req : batch) {
+                    if (m_workerStop.load(std::memory_order_acquire)) break;
+                    if (m_handle && m_workerIface && m_workerIface->work) {
+                        m_workerIface->work(m_handle, &Lv2MixPlugin::WorkerRespondCb, this,
+                                            static_cast<uint32_t>(req.size()), req.data());
+                    }
+                }
+            }
+        });
+    }
+
+    void StopWorkerThread() {
+        m_workerStop.store(true, std::memory_order_release);
+        m_workCv.notify_all();
+        if (m_workerThread.joinable()) {
+            m_workerThread.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_workReqMutex);
+            m_workRequests.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_workRespMutex);
+            m_workResponses.clear();
+        }
+    }
+
     bool InitLv2(std::string& outError) {
         std::sort(m_meta.ports.begin(), m_meta.ports.end(),
                   [](const Lv2PortDesc& a, const Lv2PortDesc& b) { return a.index < b.index; });
@@ -2148,21 +2874,22 @@ private:
         }
 
         int inAud = 0, outAud = 0;
-        size_t atomInCnt = 0, atomOutCnt = 0;
+        m_atomInPortIndices.clear();
+        m_atomOutPortIndices.clear();
         for (size_t i = 0; i < m_meta.ports.size(); ++i) {
             const auto& p = m_meta.ports[i];
             if (p.kind == Lv2PortDesc::AudioIn) ++inAud;
             else if (p.kind == Lv2PortDesc::AudioOut) ++outAud;
             else if (p.kind == Lv2PortDesc::ControlIn || p.kind == Lv2PortDesc::ControlOut) {
                 m_controlIndices.push_back(i);
-            } else if (p.kind == Lv2PortDesc::AtomIn) ++atomInCnt;
-            else if (p.kind == Lv2PortDesc::AtomOut) ++atomOutCnt;
+            } else if (p.kind == Lv2PortDesc::AtomIn) m_atomInPortIndices.push_back(p.index);
+            else if (p.kind == Lv2PortDesc::AtomOut) m_atomOutPortIndices.push_back(p.index);
         }
         m_numInChn = std::clamp(inAud, 0, 2);
         m_numOutChn = std::clamp(outAud, 0, 2);
 
-        m_atomInBufs.assign(atomInCnt, std::vector<uint8_t>(8192, 0));
-        m_atomOutBufs.assign(atomOutCnt, std::vector<uint8_t>(8192, 0));
+        m_atomInBufs.assign(m_atomInPortIndices.size(), std::vector<uint8_t>(8192, 0));
+        m_atomOutBufs.assign(m_atomOutPortIndices.size(), std::vector<uint8_t>(8192, 0));
 
         m_controlStorage.resize(m_controlIndices.size(), 0.0f);
         m_controlValues = std::make_unique<std::atomic<float>[]>(m_controlIndices.size());
@@ -2184,11 +2911,14 @@ private:
         m_logFeatData.handle = this;
         m_logFeatData.printf = &Lv2MixPlugin::NoOpLv2LogPrintf;
         m_logFeatData.vprintf = &Lv2MixPlugin::NoOpLv2LogVprintf;
+        m_workerSchedFeatData.handle = this;
+        m_workerSchedFeatData.schedule_work = &Lv2MixPlugin::WorkerScheduleCb;
 
-        m_uridAtomSequence = MapUrid(lv2_uri::kAtomSequence);
-        m_uridAtomChunk    = MapUrid(lv2_uri::kAtomChunk);
-        m_uridMidiEvent    = MapUrid(lv2_uri::kMidiEvent);
-        LV2_URID atomInt   = MapUrid(lv2_uri::kAtomInt);
+        m_uridAtomSequence      = MapUrid(lv2_uri::kAtomSequence);
+        m_uridAtomChunk         = MapUrid(lv2_uri::kAtomChunk);
+        m_uridAtomEventTransfer = MapUrid(lv2_uri::kAtomEventTransfer);
+        m_uridMidiEvent         = MapUrid(lv2_uri::kMidiEvent);
+        LV2_URID atomInt        = MapUrid(lv2_uri::kAtomInt);
 
         m_maxBlockLen = MIXBUFFERSIZE;
         m_minBlockLen = 1;
@@ -2202,18 +2932,36 @@ private:
         m_features[2] = {lv2_uri::kOptions, m_options};
         m_features[3] = {lv2_uri::kBufSizeBound, nullptr};
         m_features[4] = {lv2_uri::kLogLog, &m_logFeatData};
-        m_featurePtrs[0] = &m_features[0];
-        m_featurePtrs[1] = &m_features[1];
-        m_featurePtrs[2] = &m_features[2];
-        m_featurePtrs[3] = &m_features[3];
-        m_featurePtrs[4] = &m_features[4];
-        m_featurePtrs[5] = nullptr;
+        m_features[5] = {lv2_uri::kWorkerSchedule, &m_workerSchedFeatData};
+        for (size_t k = 0; k < 6; ++k) m_featurePtrs[k] = &m_features[k];
+        m_featurePtrs[6] = nullptr;
+
+        if (m_desc->extension_data) {
+            m_workerIface = static_cast<const LV2_Worker_Interface*>(
+                m_desc->extension_data(lv2_uri::kWorkerInterface));
+        }
+
+        // Select first supported native X11 UI if declared in bundle metadata
+        std::error_code fsEc;
+        for (const auto& ui : m_meta.uis) {
+            if (!ui.isX11 || ui.binaryPath.empty() || !fs::exists(ui.binaryPath, fsEc)) continue;
+            bool uiFeatsOk = true;
+            for (const auto& f : ui.requiredFeatures) {
+                if (!IsSupportedLv2UiFeature(f)) { uiFeatsOk = false; break; }
+            }
+            if (uiFeatsOk) {
+                m_selectedUi = ui;
+                m_hasUi = true;
+                break;
+            }
+        }
 
         double sr = static_cast<double>(std::max<uint32_t>(8000, m_SndFile.GetSampleRate()));
         if (!InstantiateHandle(sr, outError)) return false;
+        StartWorkerThreadIfNeeded();
         Resume();
         if (!m_activated) {
-            outError = "VST3 setupProcessing/setActive failed";
+            outError = "LV2 activate() failed for " + m_meta.uri;
             return false;
         }
         return true;
@@ -2277,22 +3025,58 @@ private:
     std::deque<std::string> m_idToUri;
     LV2_URID m_uridAtomSequence = 0;
     LV2_URID m_uridAtomChunk = 0;
+    LV2_URID m_uridAtomEventTransfer = 0;
     LV2_URID m_uridMidiEvent = 0;
 
     LV2_URID_Map m_uridMapFeatData{};
     LV2_URID_Unmap m_uridUnmapFeatData{};
     LV2_Log_Log m_logFeatData{};
+    LV2_Worker_Schedule m_workerSchedFeatData{};
+    const LV2_Worker_Interface* m_workerIface = nullptr;
     int32_t m_maxBlockLen = MIXBUFFERSIZE;
     int32_t m_minBlockLen = 1;
     LV2_Options_Option m_options[4]{};
-    LV2_Feature m_features[5]{};
-    const LV2_Feature* m_featurePtrs[6]{};
+    LV2_Feature m_features[6]{};
+    const LV2_Feature* m_featurePtrs[7]{};
 
+    std::vector<uint32_t> m_atomInPortIndices;
+    std::vector<uint32_t> m_atomOutPortIndices;
     std::vector<std::vector<uint8_t>> m_atomInBufs;
     std::vector<std::vector<uint8_t>> m_atomOutBufs;
     std::vector<float> m_dummyAudioIn;
     std::vector<float> m_dummyAudioOut;
     alignas(16) std::vector<uint8_t> m_dummyPortBuf;
+
+    // LV2 Worker background thread & queues
+    std::thread m_workerThread;
+    std::atomic<bool> m_workerStop{false};
+    std::mutex m_workReqMutex;
+    std::condition_variable m_workCv;
+    std::deque<std::vector<uint8_t>> m_workRequests;
+    std::mutex m_workRespMutex;
+    std::deque<std::vector<uint8_t>> m_workResponses;
+
+    // LV2 Native X11 UI state + Atom UI<->DSP queues
+    bool m_hasUi = false;
+    Lv2UiDesc m_selectedUi;
+    void* m_uiDlHandle = nullptr;
+    const LV2UI_Descriptor* m_uiDesc = nullptr;
+    LV2UI_Handle m_uiHandle = nullptr;
+    const LV2UI_Idle_Interface* m_uiIdle = nullptr;
+    const LV2UI_Resize* m_uiResizeIface = nullptr;
+    const LV2UI_Show_Interface* m_uiShow = nullptr;
+    LV2UI_Resize m_uiResizeFeatData{};
+    LV2UI_Port_Map m_uiPortMapFeatData{};
+    LV2_Extension_Data_Feature m_dataAccessFeatData{};
+    LV2_Feature m_uiFeatures[9]{};
+    const LV2_Feature* m_uiFeaturePtrs[10]{};
+    std::vector<float> m_uiLastSentControl;
+    std::atomic<bool> m_uiOpenAtomic{false};
+    std::mutex m_uiToDspMutex;
+    std::deque<AtomTransferMsg> m_uiToDspAtoms;
+    std::mutex m_dspToUiMutex;
+    std::deque<AtomTransferMsg> m_dspToUiAtoms;
+    X11PluginWindow m_x11Win;
 
     bool m_activated = false;
     double m_sampleRate = 48000.0;
@@ -2461,6 +3245,121 @@ public:
     }
 };
 
+class Vst3AttributeList final : public vst3::IAttributeList {
+public:
+    vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        if (vst3::EqualIID(iid, vst3::kFUnknownIID.bytes) || vst3::EqualIID(iid, vst3::kIAttributeListIID.bytes)) {
+            *obj = static_cast<vst3::IAttributeList*>(this);
+            addRef();
+            return vst3::kResultOk;
+        }
+        *obj = nullptr;
+        return vst3::kNoInterface;
+    }
+    uint32_t addRef() override { return ++m_ref; }
+    uint32_t release() override {
+        uint32_t r = --m_ref;
+        if (r == 0) delete this;
+        return r;
+    }
+    vst3::TResult setInt(AttrID id, int64_t value) override {
+        if (!id) return vst3::kInvalidArgument;
+        m_ints[id] = value;
+        return vst3::kResultOk;
+    }
+    vst3::TResult getInt(AttrID id, int64_t& value) override {
+        if (!id) return vst3::kInvalidArgument;
+        auto it = m_ints.find(id);
+        if (it == m_ints.end()) return vst3::kResultFalse;
+        value = it->second;
+        return vst3::kResultOk;
+    }
+    vst3::TResult setFloat(AttrID id, double value) override {
+        if (!id) return vst3::kInvalidArgument;
+        m_floats[id] = value;
+        return vst3::kResultOk;
+    }
+    vst3::TResult getFloat(AttrID id, double& value) override {
+        if (!id) return vst3::kInvalidArgument;
+        auto it = m_floats.find(id);
+        if (it == m_floats.end()) return vst3::kResultFalse;
+        value = it->second;
+        return vst3::kResultOk;
+    }
+    vst3::TResult setString(AttrID id, const vst3::TChar* str) override {
+        if (!id || !str) return vst3::kInvalidArgument;
+        std::u16string s;
+        for (size_t i = 0; i < 4096 && str[i] != 0; ++i) s.push_back(str[i]);
+        m_strings[id] = std::move(s);
+        return vst3::kResultOk;
+    }
+    vst3::TResult getString(AttrID id, vst3::TChar* str, uint32_t sizeInBytes) override {
+        if (!id || !str || sizeInBytes < sizeof(vst3::TChar)) return vst3::kInvalidArgument;
+        auto it = m_strings.find(id);
+        if (it == m_strings.end()) return vst3::kResultFalse;
+        size_t maxChars = (sizeInBytes / sizeof(vst3::TChar)) - 1;
+        size_t n = std::min(maxChars, it->second.size());
+        if (n > 0) std::memcpy(str, it->second.data(), n * sizeof(vst3::TChar));
+        str[n] = 0;
+        return vst3::kResultOk;
+    }
+    vst3::TResult setBinary(AttrID id, const void* data, uint32_t sizeInBytes) override {
+        if (!id || (!data && sizeInBytes > 0)) return vst3::kInvalidArgument;
+        std::vector<uint8_t> b(sizeInBytes);
+        if (sizeInBytes > 0) std::memcpy(b.data(), data, sizeInBytes);
+        m_bins[id] = std::move(b);
+        return vst3::kResultOk;
+    }
+    vst3::TResult getBinary(AttrID id, const void*& data, uint32_t& sizeInBytes) override {
+        if (!id) return vst3::kInvalidArgument;
+        auto it = m_bins.find(id);
+        if (it == m_bins.end()) return vst3::kResultFalse;
+        data = it->second.empty() ? nullptr : it->second.data();
+        sizeInBytes = static_cast<uint32_t>(it->second.size());
+        return vst3::kResultOk;
+    }
+
+private:
+    std::atomic<uint32_t> m_ref{1};
+    std::unordered_map<std::string, int64_t> m_ints;
+    std::unordered_map<std::string, double> m_floats;
+    std::unordered_map<std::string, std::u16string> m_strings;
+    std::unordered_map<std::string, std::vector<uint8_t>> m_bins;
+};
+
+class Vst3Message final : public vst3::IMessage {
+public:
+    Vst3Message() : m_attrs(new Vst3AttributeList()) {}
+    ~Vst3Message() {
+        if (m_attrs) m_attrs->release();
+    }
+    vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        if (vst3::EqualIID(iid, vst3::kFUnknownIID.bytes) || vst3::EqualIID(iid, vst3::kIMessageIID.bytes)) {
+            *obj = static_cast<vst3::IMessage*>(this);
+            addRef();
+            return vst3::kResultOk;
+        }
+        *obj = nullptr;
+        return vst3::kNoInterface;
+    }
+    uint32_t addRef() override { return ++m_ref; }
+    uint32_t release() override {
+        uint32_t r = --m_ref;
+        if (r == 0) delete this;
+        return r;
+    }
+    const char* getMessageID() override { return m_id.c_str(); }
+    void setMessageID(const char* id) override { m_id = id ? id : ""; }
+    vst3::IAttributeList* getAttributes() override { return m_attrs; }
+
+private:
+    std::atomic<uint32_t> m_ref{1};
+    std::string m_id;
+    Vst3AttributeList* m_attrs = nullptr;
+};
+
 class Vst3HostApp final : public vst3::IHostApplication {
 public:
     vst3::TResult queryInterface(const vst3::TUID iid, void** obj) override {
@@ -2476,8 +3375,17 @@ public:
         Utf8ToUtf16("Kobaltrak", name, 128);
         return vst3::kResultOk;
     }
-    vst3::TResult createInstance(vst3::TUID, vst3::TUID, void** obj) override {
-        if (obj) *obj = nullptr;
+    vst3::TResult createInstance(vst3::TUID cid, vst3::TUID _iid, void** obj) override {
+        if (!obj) return vst3::kInvalidArgument;
+        *obj = nullptr;
+        if (vst3::EqualIID(cid, vst3::kIMessageIID.bytes) || vst3::EqualIID(_iid, vst3::kIMessageIID.bytes)) {
+            *obj = static_cast<vst3::IMessage*>(new Vst3Message());
+            return vst3::kResultOk;
+        }
+        if (vst3::EqualIID(cid, vst3::kIAttributeListIID.bytes) || vst3::EqualIID(_iid, vst3::kIAttributeListIID.bytes)) {
+            *obj = static_cast<vst3::IAttributeList*>(new Vst3AttributeList());
+            return vst3::kResultOk;
+        }
         return vst3::kNotImplemented;
     }
 };
@@ -2693,11 +3601,13 @@ public:
     vst3::TResult restartComponent(int32_t) override { return vst3::kResultOk; }
 
     vst3::TResult resizeView(vst3::IPlugView* view, vst3::ViewRect* newSize) override {
-        if (view && newSize) {
+        if (view && newSize && !m_inResize) {
+            m_inResize = true;
             uint32_t w = static_cast<uint32_t>(std::max(100, newSize->right - newSize->left));
             uint32_t h = static_cast<uint32_t>(std::max(100, newSize->bottom - newSize->top));
             m_x11Win.Resize(w, h);
             view->onSize(newSize);
+            m_inResize = false;
         }
         return vst3::kResultOk;
     }
@@ -2994,6 +3904,8 @@ public:
             return false;
         }
         m_plugView = view;
+        m_x11Win.Sync();
+        PumpRunLoop();
         return true;
     }
 
@@ -3010,8 +3922,18 @@ public:
 
     void PumpNativeGui() override {
         PumpRunLoop();
-        if (IsNativeGuiOpen() && m_x11Win.PumpEvents()) {
-            CloseNativeGui();
+        if (IsNativeGuiOpen()) {
+            if (m_x11Win.PumpEvents()) {
+                CloseNativeGui();
+                return;
+            }
+            uint32_t newW = 0, newH = 0;
+            if (m_x11Win.ConsumeResized(newW, newH) && m_plugView &&
+                m_plugView->canResize() == vst3::kResultOk) {
+                vst3::ViewRect rc{0, 0, static_cast<int32_t>(newW), static_cast<int32_t>(newH)};
+                m_plugView->checkSizeConstraint(&rc);
+                m_plugView->onSize(&rc);
+            }
         }
     }
 
@@ -3406,7 +4328,7 @@ private:
             int ready = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 0);
             if (ready > 0) {
                 for (size_t i = 0; i < fdSnap.size(); ++i) {
-                    if ((pfds[i].revents & POLLIN) != 0) {
+                    if ((pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
                         bool stillRegistered = false;
                         {
                             std::lock_guard<std::mutex> lk(m_runLoopMutex);
@@ -3419,6 +4341,15 @@ private:
                         }
                         if (stillRegistered) {
                             fdSnap[i].handler->onFDIsSet(fdSnap[i].fd);
+                        }
+                    } else if ((pfds[i].revents & POLLNVAL) != 0) {
+                        std::lock_guard<std::mutex> lk(m_runLoopMutex);
+                        for (auto it = m_fdHandlers.begin(); it != m_fdHandlers.end(); ++it) {
+                            if (it->handler == fdSnap[i].handler && it->fd == fdSnap[i].fd) {
+                                it->handler->release();
+                                m_fdHandlers.erase(it);
+                                break;
+                            }
                         }
                     }
                 }
@@ -3458,6 +4389,7 @@ private:
     }
 
     bool m_activated = false;
+    bool m_inResize = false;
     double m_sampleRate = 48000.0;
     int64_t m_samplePos = 0;
     X11PluginWindow m_x11Win;
@@ -3478,6 +4410,7 @@ struct BuiltInParamDef {
     float maxPlain;
     float defaultNorm;
     bool isStepped;
+    const char* choices = nullptr; // Pipe-delimited labels for discrete stepped values
 };
 
 const std::vector<BuiltInParamDef>& LookupBuiltInParams(uint32_t id1, uint32_t id2) {
@@ -3486,8 +4419,8 @@ const std::vector<BuiltInParamDef>& LookupBuiltInParams(uint32_t id1, uint32_t i
         {"Wet / Dry Mix", "%", 0.0f, 100.0f, 0.50f, false},
         {"Depth", "%", 0.0f, 100.0f, 0.10f, false},
         {"Frequency", "Hz", 0.0f, 10.0f, 0.11f, false},
-        {"Wave Shape", "", 0.0f, 1.0f, 1.00f, true},
-        {"Phase", "deg", -180.0f, 180.0f, 0.75f, true},
+        {"Wave Shape", "", 0.0f, 1.0f, 1.00f, true, "Triangle|Sine"},
+        {"Phase", "deg", -180.0f, 180.0f, 0.75f, true, "-180 deg|-90 deg|0 deg|+90 deg|+180 deg"},
         {"Feedback", "%", -99.0f, 99.0f, 0.626f, false},
         {"Delay", "ms", 0.0f, 20.0f, 0.80f, false},
     };
@@ -3511,20 +4444,20 @@ const std::vector<BuiltInParamDef>& LookupBuiltInParams(uint32_t id1, uint32_t i
         {"Feedback", "%", 0.0f, 100.0f, 0.50f, false},
         {"Left Delay", "ms", 1.0f, 2000.0f, 0.25f, false},
         {"Right Delay", "ms", 1.0f, 2000.0f, 0.25f, false},
-        {"Pan Delay", "", 0.0f, 1.0f, 0.00f, true},
+        {"Pan Delay", "", 0.0f, 1.0f, 0.00f, true, "Off|On"},
     };
     static const std::vector<BuiltInParamDef> kFlanger = {
         {"Wet / Dry Mix", "%", 0.0f, 100.0f, 0.50f, false},
         {"Depth", "%", 0.0f, 100.0f, 1.00f, false},
         {"Feedback", "%", -99.0f, 99.0f, 0.247f, false},
         {"Frequency", "Hz", 0.0f, 10.0f, 0.025f, false},
-        {"Wave Shape", "", 0.0f, 1.0f, 1.00f, true},
+        {"Wave Shape", "", 0.0f, 1.0f, 1.00f, true, "Triangle|Sine"},
         {"Delay", "ms", 0.0f, 4.0f, 0.50f, false},
-        {"Phase", "deg", -180.0f, 180.0f, 0.50f, true},
+        {"Phase", "deg", -180.0f, 180.0f, 0.50f, true, "-180 deg|-90 deg|0 deg|+90 deg|+180 deg"},
     };
     static const std::vector<BuiltInParamDef> kGargle = {
         {"Rate", "Hz", 1.0f, 1000.0f, 0.02f, false},
-        {"Wave Shape", "", 0.0f, 1.0f, 0.00f, true},
+        {"Wave Shape", "", 0.0f, 1.0f, 0.00f, true, "Triangle|Square"},
     };
     static const std::vector<BuiltInParamDef> kI3DL2 = {
         {"Room", "mB", -10000.0f, 0.0f, 0.90f, false},
@@ -3539,7 +4472,7 @@ const std::vector<BuiltInParamDef>& LookupBuiltInParams(uint32_t id1, uint32_t i
         {"Diffusion", "%", 0.0f, 100.0f, 1.00f, false},
         {"Density", "%", 0.0f, 100.0f, 1.00f, false},
         {"HF Reference", "Hz", 20.0f, 20000.0f, 0.25f, false},
-        {"Quality", "", 0.0f, 3.0f, 0.67f, true},
+        {"Quality", "", 0.0f, 3.0f, 0.67f, true, "Low|Medium|High|Very High"},
     };
     static const std::vector<BuiltInParamDef> kParamEq = {
         {"Center Frequency", "Hz", 80.0f, 16000.0f, 0.50f, false},
@@ -3562,15 +4495,15 @@ const std::vector<BuiltInParamDef>& LookupBuiltInParams(uint32_t id1, uint32_t i
         {"Amplitude", "%", -100.0f, 100.0f, 0.75f, false},
         {"Offset", "%", 0.0f, 100.0f, 0.50f, false},
         {"Frequency", "", 0.0f, 1.0f, 0.29f, false},
-        {"Tempo Sync", "", 0.0f, 1.0f, 0.00f, true},
-        {"Waveform", "", 0.0f, 6.0f, 0.00f, true},
-        {"Polarity", "", 0.0f, 1.0f, 0.00f, true},
-        {"Bypassed", "", 0.0f, 1.0f, 0.00f, true},
-        {"Loop Mode", "", 0.0f, 1.0f, 0.00f, true},
+        {"Tempo Sync", "", 0.0f, 1.0f, 0.00f, true, "Free|Sync"},
+        {"Waveform", "", 0.0f, 6.0f, 0.00f, true, "Sine|Triangle|Saw|Square|Noise|Smoothed Noise|S&H"},
+        {"Polarity", "", 0.0f, 1.0f, 0.00f, true, "Normal|Inverted"},
+        {"Bypassed", "", 0.0f, 1.0f, 0.00f, true, "Active|Bypassed"},
+        {"Loop Mode", "", 0.0f, 1.0f, 0.00f, true, "Loop|One-Shot"},
         {"Current Phase", "", 0.0f, 1.0f, 0.00f, false},
     };
     static const std::vector<BuiltInParamDef> kSymEcho = {
-        {"Delay Type", "", 0.0f, 3.0f, 0.00f, true},
+        {"Delay Type", "", 0.0f, 3.0f, 0.00f, true, "Off|Normal|Cross|Center"},
         {"Delay", "rows", 0.0f, 127.0f, 0.03f, false},
         {"Feedback", "%", 0.0f, 100.0f, 0.50f, false},
     };
@@ -3665,10 +4598,28 @@ bool IsSupportedLv2Feature(const std::string& uri) {
            uri == lv2_uri::kUridUnmap ||
            uri == lv2_uri::kOptions ||
            uri == lv2_uri::kLogLog ||
+           uri == lv2_uri::kWorkerSchedule ||
            uri == lv2_uri::kBufSizeBound ||
            uri == lv2_uri::kHardRtCapable ||
            uri == lv2_uri::kInPlaceBroken ||
-           uri == lv2_uri::kIsLive;
+           uri == lv2_uri::kIsLive ||
+           uri == lv2_uri::kStateLoadDefault;
+}
+
+bool IsSupportedLv2UiFeature(const std::string& uri) {
+    return uri == lv2_uri::kUridMap ||
+           uri == lv2_uri::kUridUnmap ||
+           uri == lv2_uri::kOptions ||
+           uri == lv2_uri::kLogLog ||
+           uri == lv2_uri::kUiParent ||
+           uri == lv2_uri::kUiResize ||
+           uri == lv2_uri::kUiPortMap ||
+           uri == lv2_uri::kUiIdleInterface ||
+           uri == lv2_uri::kUiShowInterface ||
+           uri == lv2_uri::kUiNoUserResize ||
+           uri == lv2_uri::kUiFixedSize ||
+           uri == lv2_uri::kInstanceAccess ||
+           uri == lv2_uri::kDataAccess;
 }
 
 void InitX11HostSafety() {
@@ -3686,9 +4637,9 @@ std::vector<Lv2PluginDesc> ParseLv2Bundle(const std::string& bundleDir) {
     std::error_code ec;
     if (!fs::exists(manifest, ec)) return out;
 
-    std::map<std::string, Lv2PluginDesc> byUri;
+    Lv2TtlParseState state;
     std::vector<fs::path> seeAlso;
-    ParseTtlFile(manifest, bundleDir, byUri, seeAlso);
+    ParseTtlFile(manifest, bundleDir, state, seeAlso);
 
     std::vector<fs::path> visited{manifest};
     for (size_t idx = 0; idx < seeAlso.size(); ++idx) {
@@ -3699,10 +4650,36 @@ std::vector<Lv2PluginDesc> ParseLv2Bundle(const std::string& bundleDir) {
         }
         if (seen) continue;
         visited.push_back(next);
-        ParseTtlFile(next, bundleDir, byUri, seeAlso);
+        ParseTtlFile(next, bundleDir, state, seeAlso);
     }
 
-    for (auto& [uri, desc] : byUri) {
+    // Attach binaries and requiredFeatures to parsed UI descriptors
+    for (auto& [uiUri, ui] : state.uis) {
+        if (auto bit = state.binaries.find(uiUri); bit != state.binaries.end()) {
+            ui.binaryPath = bit->second;
+        }
+        if (auto fit = state.reqFeatures.find(uiUri); fit != state.reqFeatures.end()) {
+            ui.requiredFeatures = fit->second;
+        }
+    }
+
+    for (auto& [uri, desc] : state.plugins) {
+        if (auto bit = state.binaries.find(uri); bit != state.binaries.end()) {
+            desc.binaryPath = bit->second;
+        }
+        if (auto fit = state.reqFeatures.find(uri); fit != state.reqFeatures.end()) {
+            desc.requiredFeatures = fit->second;
+        }
+        if (auto uit = state.pluginUiRefs.find(uri); uit != state.pluginUiRefs.end()) {
+            for (const auto& uiUri : uit->second) {
+                auto foundUi = state.uis.find(uiUri);
+                if (foundUi != state.uis.end()) {
+                    Lv2UiDesc uiCopy = foundUi->second;
+                    if (uiCopy.binaryPath.empty()) uiCopy.binaryPath = desc.binaryPath;
+                    desc.uis.push_back(std::move(uiCopy));
+                }
+            }
+        }
         if (desc.binaryPath.empty()) continue;
         if (desc.name.empty()) desc.name = bdir.stem().string();
         if (desc.vendor.empty()) desc.vendor = "LV2";
@@ -3837,8 +4814,29 @@ std::vector<PluginParamSnapshot> QueryAnyPluginParameters(OpenMPT::IMixPlugin* p
             ps.isToggle = d.isStepped && std::fabs((d.maxPlain - d.minPlain) - 1.0f) < 1e-3f;
             ps.stepCount = d.isStepped ? static_cast<int>(std::round(d.maxPlain - d.minPlain)) : 0;
             double plain = d.minPlain + double(norm) * (d.maxPlain - d.minPlain);
-            if (ps.isToggle) ps.displayValue = (norm >= 0.5f) ? "On" : "Off";
-            else ps.displayValue = FormatFloatClean(plain, d.unit);
+            if (d.choices && d.choices[0] != '\0') {
+                std::vector<std::string> opts;
+                std::string cur;
+                for (const char* p = d.choices; ; ++p) {
+                    if (*p == '|' || *p == '\0') {
+                        opts.push_back(cur);
+                        cur.clear();
+                        if (*p == '\0') break;
+                    } else {
+                        cur.push_back(*p);
+                    }
+                }
+                if (!opts.empty()) {
+                    size_t idx = static_cast<size_t>(std::clamp<int>(
+                        static_cast<int>(std::lround(norm * float(opts.size() - 1))),
+                        0, static_cast<int>(opts.size() - 1)));
+                    ps.displayValue = opts[idx];
+                }
+            }
+            if (ps.displayValue.empty()) {
+                if (ps.isToggle) ps.displayValue = (norm >= 0.5f) ? "On" : "Off";
+                else ps.displayValue = FormatFloatClean(plain, d.unit);
+            }
         } else {
             ps.name = "Parameter " + std::to_string(i + 1);
             ps.defaultNormalized = 0.5f;

@@ -340,6 +340,7 @@ public:
     int FindFreePluginSlot() const;                          // returns 1..50 or 0 if full
     bool LoadNativePluginIntoSlot(int slotIdx, const PluginInfo& info, std::string& outError);
     bool LoadBuiltInPluginIntoSlot(int slotIdx, const BuiltInDspInfo& dsp, std::string& outError);
+    int AssignPluginToNewInstrument(int slotIdx); // Creates pure plugin instrument (MIDI Ch 1), returns 1..N or -1
     void ClearPluginSlot(int slotIdx);
 
     bool SetPluginParameter(int slotIdx, uint32_t paramIdx, float normalizedVal);
@@ -385,6 +386,8 @@ public:
     static uint8_t ParseVolCmdChar(char ch);
     static uint8_t ParseEffectChar(char ch, bool isXMMod);
     static uint8_t ResolveXmModEffectF(uint8_t cmd, uint8_t param);
+    static std::string DescribeVolCmd(uint8_t volCmd, uint8_t vol);
+    static std::string DescribeEffect(uint8_t cmd, uint8_t param, bool isXMMod);
 
 private:
     static constexpr int kMaxTelemetryChannels = 256;

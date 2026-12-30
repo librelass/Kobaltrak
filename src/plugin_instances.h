@@ -44,6 +44,13 @@ struct Lv2PortDesc {
     std::vector<Lv2ScalePoint> scalePoints;
 };
 
+struct Lv2UiDesc {
+    std::string uri;
+    std::string binaryPath;
+    bool isX11 = false;
+    std::vector<std::string> requiredFeatures;
+};
+
 struct Lv2PluginDesc {
     std::string uri;
     std::string name;
@@ -52,14 +59,16 @@ struct Lv2PluginDesc {
     std::string binaryPath;
     bool isInstrument = false;
     std::vector<std::string> requiredFeatures;
+    std::vector<Lv2UiDesc> uis;
     std::vector<Lv2PortDesc> ports;
 };
 
 // Parse all LV2 plugin descriptions in a .lv2 bundle directory
 std::vector<Lv2PluginDesc> ParseLv2Bundle(const std::string& bundleDir);
 
-// Check whether an LV2 requiredFeature URI is satisfied by Kobaltrak's LV2 host
+// Check whether an LV2 requiredFeature URI is satisfied by Kobaltrak's LV2 DSP/UI host
 bool IsSupportedLv2Feature(const std::string& uri);
+bool IsSupportedLv2UiFeature(const std::string& uri);
 
 // Dynamic libX11 safety helpers (zero DT_NEEDED on libX11):
 // Call InitX11HostSafety() before SDL_Init() and InstallNonFatalX11ErrorHandler() after SDL_Init().

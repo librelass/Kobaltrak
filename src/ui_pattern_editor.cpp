@@ -226,18 +226,23 @@ void PatternEditorUI::Draw(ModuleDoc& doc, const FontSet& fonts, PatternEditorSt
         ImGui::SameLine(0, stepGap);
 
         drawStepper("Step", "step", state.editStep, 0, 32, 1, "%02d");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rows to advance cursor automatically after entering a note/value");
         ImGui::SameLine(0, stepGap);
 
         drawStepper("Inst", "inst", state.activeInstrument, 1, pv.maxInstrument, 1, "%02d");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Active Sample/Instrument number written when entering notes");
 
         if (!narrowCtrl) ImGui::SameLine(0, 14);
         ImGui::Checkbox("Follow", &state.followSong);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Auto-scroll pattern editor to follow playback position");
         ImGui::SameLine(0, 8);
         if (ImGui::Checkbox("Loop", &state.loopPattern)) {
             doc.SetLoopPattern(state.loopPattern, state.selectedPattern);
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Loop only the current pattern during playback");
         ImGui::SameLine(0, 8);
         ImGui::Checkbox("Edit", &state.recordEdit);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enable pattern note & value editing from the keyboard");
         ImGui::SameLine(0, 8);
         if (ImGui::SmallButton("New##newpat")) {
             int np = doc.AddNewPattern(numRows);

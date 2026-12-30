@@ -107,6 +107,8 @@ inline constexpr IID kIBStreamIID           {0xC3BF6EA2, 0x30994EF5, 0x9B6BF990,
 inline constexpr IID kIPlugViewIID          {0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29};
 inline constexpr IID kIPlugFrameIID         {0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3};
 inline constexpr IID kIRunLoopIID           {0x18C35366, 0x97764F1A, 0x9C5B8385, 0x7A871389};
+inline constexpr IID kIAttributeListIID     {0x1E5F0AEB, 0xCC7F4533, 0xA2544011, 0x38AD5EE4};
+inline constexpr IID kIMessageIID           {0x936F033B, 0xC6C047DB, 0xBB0882F8, 0x13C1E613};
 
 // Base COM interface
 class FUnknown {
@@ -442,11 +444,24 @@ public:
     virtual IPlugView* createView(const char* name) = 0;
 };
 
+class IAttributeList : public FUnknown {
+public:
+    using AttrID = const char*;
+    virtual TResult setInt(AttrID id, int64_t value) = 0;
+    virtual TResult getInt(AttrID id, int64_t& value) = 0;
+    virtual TResult setFloat(AttrID id, double value) = 0;
+    virtual TResult getFloat(AttrID id, double& value) = 0;
+    virtual TResult setString(AttrID id, const TChar* string) = 0;
+    virtual TResult getString(AttrID id, TChar* string, uint32_t sizeInBytes) = 0;
+    virtual TResult setBinary(AttrID id, const void* data, uint32_t sizeInBytes) = 0;
+    virtual TResult getBinary(AttrID id, const void*& data, uint32_t& sizeInBytes) = 0;
+};
+
 class IMessage : public FUnknown {
 public:
     virtual const char* getMessageID() = 0;
     virtual void setMessageID(const char* id) = 0;
-    virtual FUnknown* getAttributes() = 0;
+    virtual IAttributeList* getAttributes() = 0;
 };
 
 class IConnectionPoint : public FUnknown {

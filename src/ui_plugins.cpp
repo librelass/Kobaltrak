@@ -191,6 +191,7 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
     if (ImGui::SmallButton(bypassed ? "Bypassed##byp" : "Active##byp")) {
         doc.SetPluginBypass(slotIdx, !bypassed);
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle plugin bypass (pass audio through unprocessed)");
     ImGui::PopStyleColor();
     ImGui::SameLine(0, 6);
 
@@ -198,6 +199,7 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
     if (ImGui::Checkbox("Master FX", &masterFx)) {
         doc.SetPluginMasterEffect(slotIdx, masterFx);
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Process the entire song's Master output through this plugin");
 
     if (det.hasNativeGui) {
         ImGui::SameLine(0, 6);
@@ -205,9 +207,10 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
             if (det.nativeGuiOpen) {
                 doc.ClosePluginNativeGui(slotIdx);
             } else if (!doc.OpenPluginNativeGui(slotIdx)) {
-                if (onNotify) onNotify("Native X11 GUI unavailable on current display server; using built-in parameter UI.");
+                if (onNotify) onNotify("Plugin does not provide a compatible Linux X11 GUI (or display unavailable); using built-in parameter UI.");
             }
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open or close this plugin's native Linux X11 interface");
     }
 
     if (!isFloating) {
@@ -216,11 +219,13 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
         if (ImGui::SmallButton(detached ? "Popout*" : "Popout")) {
             state.floatingEditorSlots.insert(slotIdx);
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open this plugin's parameter editor in a floating window");
         ImGui::SameLine(0, 5);
         if (ImGui::SmallButton("Replace...")) {
             state.pickerTargetSlot = slotIdx;
             state.showAddPicker = true;
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Replace this slot with another plugin");
         ImGui::SameLine(0, 5);
         ImGui::PushStyleColor(ImGuiCol_Button, theme::Hex(theme::HEX_CLIP_ERROR, 0.24f));
         if (ImGui::SmallButton("Remove")) {
@@ -235,7 +240,7 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
 
     // Routing & Mix Controls Panel
     ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::Hex(theme::HEX_CRUST));
-    ImGui::BeginChild("##MixRoutingBox", ImVec2(0, narrow ? 92.0f : 62.0f), true, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("##MixRoutingBox", ImVec2(0, narrow ? 96.0f : 66.0f), true, ImGuiWindowFlags_NoScrollbar);
     {
         if (fonts.uiTabular) ImGui::PushFont(fonts.uiTabular);
         float wetPct = (1.0f - det.dryRatio) * 100.0f;
@@ -246,6 +251,7 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
         if (ImGui::SliderFloat("##WetSlider", &wetPct, 0.0f, 100.0f, "%.0f%%")) {
             doc.SetPluginDryRatio(slotIdx, 1.0f - wetPct / 100.0f);
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Wet / Dry balance (100%% = fully processed, 0%% = dry only)");
 
         ImGui::SameLine(0, 8);
         float gainMul = static_cast<float>(det.gain) * 0.1f;
@@ -255,6 +261,7 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
         if (ImGui::SliderFloat("##GainSlider", &gainMul, 0.1f, 4.0f, "%.1fx")) {
             doc.SetPluginGain(slotIdx, static_cast<int>(std::lround(gainMul * 10.0f)));
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Plugin output gain multiplier (1.0x = unity)");
 
         if (!narrow) ImGui::SameLine(0, 10);
         const char* mixModes[] = {"Default", "Wet Sub", "Dry Sub", "Mix Sub", "Mid Sub", "L/R Bal", "Instrument"};
@@ -264,6 +271,13 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
         ImGui::SetNextItemWidth(veryNarrow ? 92.0f : 100.0f);
         if (ImGui::Combo("##MixMode", &mm, mixModes, 7)) {
             doc.SetPluginMixMode(slotIdx, mm);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("OpenMPT wet/dry mixing mode:\n"
+                              "Default: standard wet/dry blend\n"
+                              "Wet/Dry/Mix/Mid Sub: phase-subtraction modes\n"
+                              "L/R Bal: stereo balance wet/dry\n"
+                              "Instrument: full wet synth output");
         }
 
         ImGui::SameLine(0, 8);
@@ -282,13 +296,13 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
             }
             ImGui::EndCombo();
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Route this plugin's output to Master or chain into a higher FX slot");
 
-        // Second line: Routing summary + latency
+        // Second line: Routing summary + one-click assign + latency
         std::string routeInfo = "Inputs: ";
         if (det.masterEffect) routeInfo += "Master Bus";
         else if (det.routedChannels.empty() && det.routedInstruments.empty()) {
-            routeInfo += det.isInstrument ? "None (assign an Instrument in Instruments tab)"
-                                          : "None (enable Master FX or assign a Channel in General tab)";
+            routeInfo += "None";
         } else {
             bool first = true;
             for (int c : det.routedChannels) {
@@ -302,8 +316,44 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
                 first = false;
             }
         }
-        ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "%s  |  Latency: %u smp",
-                           routeInfo.c_str(), unsigned(det.latencySamples));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "%s", routeInfo.c_str());
+
+        if (det.isInstrument && det.routedInstruments.empty()) {
+            ImGui::SameLine(0, 8);
+            ImGui::PushStyleColor(ImGuiCol_Button, theme::Hex(theme::HEX_BLUE, 0.28f));
+            if (ImGui::SmallButton("+ Create Instrument")) {
+                int newIns = doc.AssignPluginToNewInstrument(slotIdx);
+                if (newIns > 0) {
+                    if (onNotify) onNotify("Created Instrument " + std::to_string(newIns) + " routed to FX" + std::to_string(slotIdx));
+                } else if (onNotify) {
+                    onNotify("Current module format does not support instruments (use .mptm / .it / .xm).");
+                }
+            }
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Create a dedicated Instrument routed to this synth on MIDI Ch 1 so you can sequence it in Patterns");
+        } else if (!det.isInstrument && !det.masterEffect) {
+            ImGui::SameLine(0, 8);
+            GeneralViewData gv = doc.GetGeneralSnapshot();
+            if (gv.valid && gv.numChannels > 0) {
+                ImGui::SetNextItemWidth(92.0f);
+                if (ImGui::BeginCombo("##QuickRouteCh", "+ Route Ch")) {
+                    for (int c = 0; c < gv.numChannels; ++c) {
+                        bool isRouted = (gv.channels[c].mixPlugin == slotIdx);
+                        char cl[48];
+                        std::snprintf(cl, sizeof(cl), "Ch %02d%s", c + 1, isRouted ? " (routed)" : "");
+                        if (ImGui::Selectable(cl, isRouted)) {
+                            doc.SetChannelMixPlugin(c, isRouted ? 0 : slotIdx);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Assign or unassign tracker channels to feed audio into this effect");
+            }
+        }
+
+        ImGui::SameLine(0, 10);
+        ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "|  Latency: %u smp", unsigned(det.latencySamples));
         if (fonts.uiTabular) ImGui::PopFont();
     }
     ImGui::EndChild();
@@ -311,7 +361,7 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
 
     // Audition keyboard for Instrument / MIDI-capable plugins
     if (det.isInstrument || det.format == PluginInfo::CLAP || det.format == PluginInfo::LV2 || det.format == PluginInfo::VST3) {
-        if (det.isInstrument) {
+        if (det.isInstrument || state.showEffectAudition) {
             DrawAuditionKeyboard(doc, fonts, state, slotIdx);
             ImGui::Separator();
         }
@@ -323,13 +373,22 @@ void DrawParameterEditorBody(ModuleDoc& doc, const FontSet& fonts, PluginsUIStat
     ImGui::TextColored(theme::Hex(theme::HEX_BLUE), "Parameters (%u)", unsigned(det.params.size()));
     if (fonts.uiBold) ImGui::PopFont();
     ImGui::SameLine(0, 10);
-    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - 96.0f, 100.0f, 260.0f));
+    float filterRightReserve = (!det.isInstrument && det.format != PluginInfo::BuiltInDsp) ? 168.0f : 96.0f;
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - filterRightReserve, 90.0f, 240.0f));
     ImGui::InputTextWithHint("##ParamFilter", "Filter parameters...", state.paramFilter, sizeof(state.paramFilter));
     ImGui::SameLine(0, 6);
     if (ImGui::SmallButton("Reset All")) {
         for (const auto& p : det.params) {
             if (!p.isReadOnly) doc.ResetPluginParameter(slotIdx, p.index);
         }
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset all editable parameters to plugin defaults");
+    if (!det.isInstrument && det.format != PluginInfo::BuiltInDsp) {
+        ImGui::SameLine(0, 6);
+        if (ImGui::SmallButton(state.showEffectAudition ? "Hide Keys" : "MIDI Keys")) {
+            state.showEffectAudition = !state.showEffectAudition;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show/hide MIDI audition keyboard (useful for synths/vocoders classified as effects)");
     }
 
     std::string flt = ToLowerAscii(state.paramFilter);
@@ -630,7 +689,7 @@ void PluginsUI::DrawPluginPickerModal(ModuleDoc& doc, PluginHost& host, const Fo
         auto discovered = host.DiscoveredPlugins();
         const auto& builtIns = PluginHost::BuiltInDspCatalog();
 
-        ImGui::BeginChild("PickerTableWrap", ImVec2(0, -64), true);
+        ImGui::BeginChild("PickerTableWrap", ImVec2(0, -90), true);
         if (ImGui::BeginTable("PickerTbl", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY)) {
             ImGui::TableSetupColumn("Format", ImGuiTableColumnFlags_WidthFixed, 58);
             ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 0.36f);
@@ -658,9 +717,13 @@ void PluginsUI::DrawPluginPickerModal(ModuleDoc& doc, PluginHost& host, const Fo
                     if (ImGui::SmallButton("Load")) {
                         std::string err;
                         if (doc.LoadBuiltInPluginIntoSlot(targetSlot, d, err)) {
+                            if (state.autoRouteEffectMaster) doc.SetPluginMasterEffect(targetSlot, true);
                             state.selectedSlot = targetSlot;
                             state.showAddPicker = false;
-                            if (onNotify) onNotify(std::string("Loaded ") + d.name + " into FX" + std::to_string(targetSlot));
+                            if (onNotify) {
+                                onNotify(std::string("Loaded ") + d.name + " into FX" + std::to_string(targetSlot) +
+                                         (state.autoRouteEffectMaster ? " (Master FX)" : ""));
+                            }
                         } else if (onNotify) {
                             onNotify("Plugin load failed: " + err);
                         }
@@ -693,9 +756,17 @@ void PluginsUI::DrawPluginPickerModal(ModuleDoc& doc, PluginHost& host, const Fo
                 if (ImGui::SmallButton("Load")) {
                     std::string err;
                     if (doc.LoadNativePluginIntoSlot(targetSlot, p, err)) {
+                        std::string extra;
+                        if (p.isInstrument && state.autoAssignSynthInst) {
+                            int newIns = doc.AssignPluginToNewInstrument(targetSlot);
+                            if (newIns > 0) extra = " (assigned to Instrument " + std::to_string(newIns) + ")";
+                        } else if (!p.isInstrument && state.autoRouteEffectMaster) {
+                            doc.SetPluginMasterEffect(targetSlot, true);
+                            extra = " (Master FX)";
+                        }
                         state.selectedSlot = targetSlot;
                         state.showAddPicker = false;
-                        if (onNotify) onNotify("Loaded " + p.name + " into FX" + std::to_string(targetSlot));
+                        if (onNotify) onNotify("Loaded " + p.name + " into FX" + std::to_string(targetSlot) + extra);
                     } else if (onNotify) {
                         onNotify("Plugin load failed: " + err);
                     }
@@ -707,6 +778,17 @@ void PluginsUI::DrawPluginPickerModal(ModuleDoc& doc, PluginHost& host, const Fo
             ImGui::EndTable();
         }
         ImGui::EndChild();
+
+        // Auto-routing options bar
+        ImGui::Checkbox("Auto-assign Synths to new Instrument", &state.autoAssignSynthInst);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Automatically creates a dedicated Instrument (MIDI Ch 1, no sample bleed) when loading a Synth plugin");
+        }
+        ImGui::SameLine(0, 14);
+        ImGui::Checkbox("Auto-enable Master FX for Effects", &state.autoRouteEffectMaster);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Automatically routes loaded Effects onto the Master output bus so you hear them right away");
+        }
 
         // Custom directory scan bar (helpful for non-standard plugin folders!)
         ImGui::AlignTextToFramePadding();

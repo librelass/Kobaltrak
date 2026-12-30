@@ -2542,6 +2542,30 @@ bool ModuleDoc::LoadBuiltInPluginIntoSlot(int slotIdx, const BuiltInDspInfo& dsp
     return true;
 }
 
+int ModuleDoc::AssignPluginToNewInstrument(int slotIdx) {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
+    if (!m_snd || slotIdx < 1 || slotIdx > static_cast<int>(OpenMPT::MAX_MIXPLUGINS)) return -1;
+    if (m_snd->GetModSpecifications().instrumentsMax == 0) return -1;
+    const auto& slot = m_snd->m_MixPlugins[slotIdx - 1];
+    if (!slot.IsValidPlugin()) return -1;
+
+    int next = static_cast<int>(m_snd->GetNumInstruments()) + 1;
+    if (next >= static_cast<int>(OpenMPT::MAX_INSTRUMENTS)) return -1;
+    auto* ins = m_snd->AllocateInstrument(static_cast<OpenMPT::INSTRUMENTINDEX>(next), 0);
+    if (!ins) return -1;
+
+    std::string pname = CleanCString(slot.Info.szName.buf, sizeof(slot.Info.szName.buf));
+    if (pname.empty()) pname = "FX" + std::to_string(slotIdx) + " Plugin";
+    ins->name = pname;
+    ins->nMixPlug = static_cast<OpenMPT::PLUGINDEX>(slotIdx);
+    ins->nMidiChannel = OpenMPT::MidiFirstChannel; // MIDI Ch 1
+    for (int n = 0; n < 120; ++n) ins->Keyboard[n] = 0;
+
+    m_modified.store(true, std::memory_order_release);
+    BumpRevisionLocked();
+    return next;
+}
+
 void ModuleDoc::ClearPluginSlot(int slotIdx) {
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     if (!m_snd || slotIdx < 1 || slotIdx > static_cast<int>(OpenMPT::MAX_MIXPLUGINS)) return;
@@ -2683,7 +2707,7 @@ bool ModuleDoc::OpenPluginNativeGui(int slotIdx) {
     auto& slot = m_snd->m_MixPlugins[slotIdx - 1];
     if (auto* nat = AsNativeMixPlugin(slot.pMixPlugin)) {
         char title[96];
-        std::snprintf(title, sizeof(title), "FX%02d: %s — Kobaltrak", slotIdx, nat->PluginName().c_str());
+        std::snprintf(title, sizeof(title), "FX%02d: %s - Kobaltrak", slotIdx, nat->PluginName().c_str());
         bool ok = false;
         try {
             ok = nat->OpenNativeGui(title);
@@ -3440,6 +3464,115 @@ uint8_t ModuleDoc::ResolveXmModEffectF(uint8_t cmd, uint8_t param) {
         return static_cast<uint8_t>((param < 0x20) ? OpenMPT::CMD_SPEED : OpenMPT::CMD_TEMPO);
     }
     return cmd;
+}
+
+std::string ModuleDoc::DescribeVolCmd(uint8_t volCmd, uint8_t vol) {
+    if (volCmd == OpenMPT::VOLCMD_NONE) return {};
+    char buf[96];
+    switch (volCmd) {
+        case OpenMPT::VOLCMD_VOLUME:        std::snprintf(buf, sizeof(buf), "Set Volume %u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_PANNING:       std::snprintf(buf, sizeof(buf), "Set Panning %u (0=L, 32=C, 64=R)", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_VOLSLIDEUP:    std::snprintf(buf, sizeof(buf), "Volume Slide Up +%u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_VOLSLIDEDOWN:  std::snprintf(buf, sizeof(buf), "Volume Slide Down -%u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_FINEVOLUP:     std::snprintf(buf, sizeof(buf), "Fine Volume Up +%u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_FINEVOLDOWN:   std::snprintf(buf, sizeof(buf), "Fine Volume Down -%u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_VIBRATOSPEED:  std::snprintf(buf, sizeof(buf), "Vibrato Speed %u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_VIBRATODEPTH:  std::snprintf(buf, sizeof(buf), "Vibrato Depth %u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_PANSLIDELEFT:  std::snprintf(buf, sizeof(buf), "Pan Slide Left %u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_PANSLIDERIGHT: std::snprintf(buf, sizeof(buf), "Pan Slide Right %u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_TONEPORTAMENTO:std::snprintf(buf, sizeof(buf), "Tone Portamento %u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_PORTAUP:       std::snprintf(buf, sizeof(buf), "Portamento Up %u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_PORTADOWN:     std::snprintf(buf, sizeof(buf), "Portamento Down %u", unsigned(vol)); break;
+        case OpenMPT::VOLCMD_OFFSET:        std::snprintf(buf, sizeof(buf), "Sample Offset %u", unsigned(vol)); break;
+        default:                            std::snprintf(buf, sizeof(buf), "Vol Cmd %u", unsigned(vol)); break;
+    }
+    return buf;
+}
+
+std::string ModuleDoc::DescribeEffect(uint8_t cmd, uint8_t param, bool isXMMod) {
+    if (cmd == OpenMPT::CMD_NONE) return {};
+    char cBuf[2], pBuf[3];
+    FormatEffect(cmd, param, isXMMod, cBuf, pBuf);
+    unsigned hi = (param >> 4) & 0x0F;
+    unsigned lo = param & 0x0F;
+    char desc[128];
+    switch (cmd) {
+        case OpenMPT::CMD_SPEED:           std::snprintf(desc, sizeof(desc), "Set Speed (%u ticks/row)", unsigned(param)); break;
+        case OpenMPT::CMD_TEMPO:
+            if (param < 0x10)              std::snprintf(desc, sizeof(desc), "Tempo Slide Down (-%u BPM)", unsigned(param));
+            else if (param < 0x20)         std::snprintf(desc, sizeof(desc), "Tempo Slide Up (+%u BPM)", unsigned(param - 0x10));
+            else                           std::snprintf(desc, sizeof(desc), "Set Tempo (%u BPM)", unsigned(param));
+            break;
+        case OpenMPT::CMD_POSITIONJUMP:    std::snprintf(desc, sizeof(desc), "Jump to Order %u", unsigned(param)); break;
+        case OpenMPT::CMD_PATTERNBREAK:    std::snprintf(desc, sizeof(desc), "Pattern Break to Row %u", unsigned(param)); break;
+        case OpenMPT::CMD_VOLUME:          std::snprintf(desc, sizeof(desc), "Set Channel Volume %u", unsigned(param)); break;
+        case OpenMPT::CMD_VOLUMESLIDE:
+            if (param == 0)                std::snprintf(desc, sizeof(desc), "Volume Slide (continue)");
+            else if (hi == 0xF && lo > 0)  std::snprintf(desc, sizeof(desc), "Fine Volume Down (-%u)", lo);
+            else if (lo == 0xF && hi > 0)  std::snprintf(desc, sizeof(desc), "Fine Volume Up (+%u)", hi);
+            else if (hi > 0)               std::snprintf(desc, sizeof(desc), "Volume Slide Up (+%u)", hi);
+            else                           std::snprintf(desc, sizeof(desc), "Volume Slide Down (-%u)", lo);
+            break;
+        case OpenMPT::CMD_PORTAMENTOUP:    std::snprintf(desc, sizeof(desc), "Pitch Slide Up (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_PORTAMENTODOWN:  std::snprintf(desc, sizeof(desc), "Pitch Slide Down (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_TONEPORTAMENTO:  std::snprintf(desc, sizeof(desc), "Tone Portamento (glide %02X)", unsigned(param)); break;
+        case OpenMPT::CMD_VIBRATO:         std::snprintf(desc, sizeof(desc), "Vibrato (speed %u, depth %u)", hi, lo); break;
+        case OpenMPT::CMD_FINEVIBRATO:     std::snprintf(desc, sizeof(desc), "Fine Vibrato (speed %u, depth %u)", hi, lo); break;
+        case OpenMPT::CMD_TREMOR:          std::snprintf(desc, sizeof(desc), "Tremor (on %u, off %u)", hi, lo); break;
+        case OpenMPT::CMD_ARPEGGIO:        std::snprintf(desc, sizeof(desc), "Arpeggio (+%u, +%u semitones)", hi, lo); break;
+        case OpenMPT::CMD_VIBRATOVOL:      std::snprintf(desc, sizeof(desc), "Vibrato + Vol Slide (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_TONEPORTAVOL:    std::snprintf(desc, sizeof(desc), "Tone Porta + Vol Slide (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_CHANNELVOLUME:   std::snprintf(desc, sizeof(desc), "Set Channel Volume %u", unsigned(param)); break;
+        case OpenMPT::CMD_CHANNELVOLSLIDE: std::snprintf(desc, sizeof(desc), "Channel Volume Slide (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_OFFSET:          std::snprintf(desc, sizeof(desc), "Sample Offset (%u * 256 smp)", unsigned(param)); break;
+        case OpenMPT::CMD_PANNINGSLIDE:    std::snprintf(desc, sizeof(desc), "Panning Slide (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_RETRIG:          std::snprintf(desc, sizeof(desc), "Retrigger Note (vol %u, every %u ticks)", hi, lo); break;
+        case OpenMPT::CMD_TREMOLO:         std::snprintf(desc, sizeof(desc), "Tremolo (speed %u, depth %u)", hi, lo); break;
+        case OpenMPT::CMD_GLOBALVOLUME:    std::snprintf(desc, sizeof(desc), "Set Global Volume %u", unsigned(param)); break;
+        case OpenMPT::CMD_GLOBALVOLSLIDE:  std::snprintf(desc, sizeof(desc), "Global Volume Slide (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_PANNING8:        std::snprintf(desc, sizeof(desc), "Set Panning (%u/255)", unsigned(param)); break;
+        case OpenMPT::CMD_PANBRELLO:       std::snprintf(desc, sizeof(desc), "Panbrello (speed %u, depth %u)", hi, lo); break;
+        case OpenMPT::CMD_KEYOFF:          std::snprintf(desc, sizeof(desc), "Key Off after %u ticks", unsigned(param)); break;
+        case OpenMPT::CMD_SETENVPOSITION:  std::snprintf(desc, sizeof(desc), "Set Envelope Position (tick %u)", unsigned(param)); break;
+        case OpenMPT::CMD_MIDI:            std::snprintf(desc, sizeof(desc), "MIDI Macro / Filter Cutoff (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_SMOOTHMIDI:      std::snprintf(desc, sizeof(desc), "Smooth MIDI Macro (%02X)", unsigned(param)); break;
+        case OpenMPT::CMD_DELAYCUT:        std::snprintf(desc, sizeof(desc), "Note Delay %u / Cut %u ticks", hi, lo); break;
+        case OpenMPT::CMD_S3MCMDEX:
+            switch (hi) {
+                case 0x7: std::snprintf(desc, sizeof(desc), "Instrument Control (S7%X)", lo); break;
+                case 0x8: std::snprintf(desc, sizeof(desc), "Set Coarse Panning (%u/15)", lo); break;
+                case 0x9:
+                    if (lo == 1) std::snprintf(desc, sizeof(desc), "Surround Sound On");
+                    else if (lo == 0) std::snprintf(desc, sizeof(desc), "Surround Sound Off");
+                    else std::snprintf(desc, sizeof(desc), "Sound Control (S9%X)", lo);
+                    break;
+                case 0xB:
+                    if (lo == 0) std::snprintf(desc, sizeof(desc), "Set Pattern Loop Start");
+                    else std::snprintf(desc, sizeof(desc), "Loop Pattern %u times", lo);
+                    break;
+                case 0xC: std::snprintf(desc, sizeof(desc), "Note Cut after %u ticks", lo); break;
+                case 0xD: std::snprintf(desc, sizeof(desc), "Note Delay %u ticks", lo); break;
+                case 0xE: std::snprintf(desc, sizeof(desc), "Pattern Delay %u rows", lo); break;
+                default:  std::snprintf(desc, sizeof(desc), "Extended S3M/IT Effect (S%02X)", unsigned(param)); break;
+            }
+            break;
+        case OpenMPT::CMD_MODCMDEX:
+            switch (hi) {
+                case 0x1: std::snprintf(desc, sizeof(desc), "Fine Porta Up (%u)", lo); break;
+                case 0x2: std::snprintf(desc, sizeof(desc), "Fine Porta Down (%u)", lo); break;
+                case 0x8: std::snprintf(desc, sizeof(desc), "Set Coarse Panning (%u/15)", lo); break;
+                case 0x9: std::snprintf(desc, sizeof(desc), "Retrigger Note every %u ticks", lo); break;
+                case 0xA: std::snprintf(desc, sizeof(desc), "Fine Volume Up (+%u)", lo); break;
+                case 0xB: std::snprintf(desc, sizeof(desc), "Fine Volume Down (-%u)", lo); break;
+                case 0xC: std::snprintf(desc, sizeof(desc), "Note Cut after %u ticks", lo); break;
+                case 0xD: std::snprintf(desc, sizeof(desc), "Note Delay %u ticks", lo); break;
+                case 0xE: std::snprintf(desc, sizeof(desc), "Pattern Delay %u rows", lo); break;
+                default:  std::snprintf(desc, sizeof(desc), "Extended MOD/XM Effect (E%02X)", unsigned(param)); break;
+            }
+            break;
+        default: std::snprintf(desc, sizeof(desc), "Effect %s%s", cBuf, pBuf); break;
+    }
+    return std::string(cBuf) + pBuf + ": " + desc;
 }
 
 } // namespace kobaltrak

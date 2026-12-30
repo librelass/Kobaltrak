@@ -71,18 +71,25 @@ void SampleInstUI::DrawSamplesTab(ModuleDoc& doc, const FontSet& fonts, SampleEd
         ImGui::PopStyleColor();
         ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("Normalize")) doc.ApplySampleOp(state.selectedSample, ModuleDoc::SampleOp::Normalize);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scale sample peak to 0 dBFS");
         ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("Amp +")) doc.ApplySampleOp(state.selectedSample, ModuleDoc::SampleOp::AmplifyUp);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Amplify sample level (+25%%)");
         ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("Amp -")) doc.ApplySampleOp(state.selectedSample, ModuleDoc::SampleOp::AmplifyDown);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Attenuate sample level (-20%%)");
         ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("Reverse")) doc.ApplySampleOp(state.selectedSample, ModuleDoc::SampleOp::Reverse);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reverse sample audio");
         if (!narrowSmp) ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("Invert")) doc.ApplySampleOp(state.selectedSample, ModuleDoc::SampleOp::Invert);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Invert sample waveform polarity (180 deg phase flip)");
         ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("DC")) doc.ApplySampleOp(state.selectedSample, ModuleDoc::SampleOp::DcOffset);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove DC offset (re-center waveform around zero)");
         ImGui::SameLine(0, 4);
         if (ImGui::SmallButton("Trim")) doc.ApplySampleOp(state.selectedSample, ModuleDoc::SampleOp::Trim);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Trim leading and trailing silence");
 
         ImGui::Separator();
 
@@ -108,6 +115,7 @@ void SampleInstUI::DrawSamplesTab(ModuleDoc& doc, const FontSet& fonts, SampleEd
         ImGui::SameLine(0, 8);
         int globVol = sv.globalVol;
         ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "Glb");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Sample Global Volume multiplier (0..64)");
         ImGui::SameLine(0, 4);
         ImGui::SetNextItemWidth(narrowSmp ? 50.0f : 60.0f);
         if (ImGui::SliderInt("##GlobVol", &globVol, 0, 64)) doc.SetSampleGlobalVol(state.selectedSample, globVol);
@@ -115,6 +123,7 @@ void SampleInstUI::DrawSamplesTab(ModuleDoc& doc, const FontSet& fonts, SampleEd
         if (!narrowSmp) ImGui::SameLine(0, 8);
         bool setPan = sv.setPan;
         if (ImGui::Checkbox("Pan", &setPan)) doc.SetSampleSetPan(state.selectedSample, setPan);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enable sample default panning (overrides channel pan when note triggers)");
         ImGui::SameLine(0, 4);
         int panVal = sv.panning;
         ImGui::SetNextItemWidth(narrowSmp ? 68.0f : 76.0f);
@@ -307,6 +316,7 @@ void SampleInstUI::DrawInstrumentsTab(ModuleDoc& doc, const FontSet& fonts, Inst
         ImGui::SameLine(0, 10);
         int fade = iv.fadeOut;
         ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "Fade");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fade-out speed after Key-Off / Note-Fade (higher = faster fade)");
         ImGui::SameLine(0, 4);
         ImGui::SetNextItemWidth(108.0f);
         if (ImGui::InputInt("##IFade", &fade, 64, 256)) doc.SetInstrumentFadeOut(state.selectedInstrument, fade);
@@ -315,13 +325,16 @@ void SampleInstUI::DrawInstrumentsTab(ModuleDoc& doc, const FontSet& fonts, Inst
         int nna = iv.nna;
         const char* nnaItems[] = {"Cut", "Continue", "Note Off", "Note Fade"};
         ImGui::TextColored(theme::Hex(theme::HEX_SUBTEXT0), "NNA");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("New Note Action: what happens to the previous note on the same channel when a new note plays");
         ImGui::SameLine(0, 4);
         ImGui::SetNextItemWidth(100);
         if (ImGui::Combo("##INNA", &nna, nnaItems, 4)) doc.SetInstrumentNNA(state.selectedInstrument, nna);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("New Note Action: Cut / Continue (polyphony) / Note Off / Note Fade");
 
         int cut = iv.cutoff;
         bool useCut = iv.cutoffEnabled;
         if (ImGui::Checkbox("Cutoff", &useCut)) doc.SetInstrumentCutoff(state.selectedInstrument, cut, useCut);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enable resonant low-pass filter cutoff for this instrument");
         ImGui::SameLine(0, 4);
         ImGui::SetNextItemWidth(narrowIns ? 76.0f : 96.0f);
         if (ImGui::SliderInt("##ICut", &cut, 0, 127)) doc.SetInstrumentCutoff(state.selectedInstrument, cut, true);
@@ -330,6 +343,7 @@ void SampleInstUI::DrawInstrumentsTab(ModuleDoc& doc, const FontSet& fonts, Inst
         int reso = iv.resonance;
         bool useReso = iv.resonanceEnabled;
         if (ImGui::Checkbox("Reso", &useReso)) doc.SetInstrumentResonance(state.selectedInstrument, reso, useReso);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enable filter resonance peak for this instrument");
         ImGui::SameLine(0, 4);
         ImGui::SetNextItemWidth(narrowIns ? 76.0f : 96.0f);
         if (ImGui::SliderInt("##IReso", &reso, 0, 127)) doc.SetInstrumentResonance(state.selectedInstrument, reso, true);
@@ -416,12 +430,16 @@ void SampleInstUI::DrawInstrumentsTab(ModuleDoc& doc, const FontSet& fonts, Inst
         bool sustain = env.sustain;
         bool carry = env.carry;
         if (ImGui::Checkbox("Enabled", &enabled)) doc.SetInstrumentEnvFlag(state.selectedInstrument, state.activeEnvTab, 0, enabled);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enable this envelope");
         ImGui::SameLine(0, 6);
         if (ImGui::Checkbox("Loop", &loop)) doc.SetInstrumentEnvFlag(state.selectedInstrument, state.activeEnvTab, 1, loop);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Loop the envelope between its loop start and end points");
         if (!narrowEnv) ImGui::SameLine(0, 6);
         if (ImGui::Checkbox("Sustain", &sustain)) doc.SetInstrumentEnvFlag(state.selectedInstrument, state.activeEnvTab, 2, sustain);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hold/loop envelope at sustain points until Key-Off");
         ImGui::SameLine(0, 6);
         if (ImGui::Checkbox("Carry", &carry)) doc.SetInstrumentEnvFlag(state.selectedInstrument, state.activeEnvTab, 3, carry);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Envelope Carry: continue from previous note's envelope position instead of resetting to tick 0");
 
         if (!narrowEnv) ImGui::SameLine(0, 8);
         if (ImGui::SmallButton("+ Node")) {
